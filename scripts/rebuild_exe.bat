@@ -29,6 +29,16 @@ python -m PyInstaller ^
     --exclude-module "PySide6.QtPdf" ^
     --exclude-module "PySide6.QtMultimedia" ^
     --exclude-module "PySide6.QtNetwork" ^
+    --exclude-module "PySide6.QtSvg" ^
+    --exclude-module "PySide6.QtSvgWidgets" ^
+    --exclude-module "PySide6.QtOpenGL" ^
+    --exclude-module "PySide6.QtOpenGLWidgets" ^
+    --exclude-module "PySide6.QtSql" ^
+    --exclude-module "PySide6.QtDBus" ^
+    --exclude-module "PySide6.QtTest" ^
+    --exclude-module "PySide6.QtPrintSupport" ^
+    --exclude-module "PySide6.QtConcurrent" ^
+    --exclude-module "PySide6.QtXml" ^
     --exclude-module "PIL" ^
     --exclude-module "fontTools" ^
     --exclude-module "brotli" ^

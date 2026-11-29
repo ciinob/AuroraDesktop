@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -215,7 +216,9 @@ def item_rel_key(item_path: Path) -> str:
 
 
 class ShortcutIconLoader:
-    """High-DPI crisp shortcut icon extractor with custom icon overrides and persistent PNG cache."""
+    """High-DPI crisp shortcut icon extractor with custom icon overrides and bounded LRU cache."""
+
+    MAX_MEM_CACHE = 96
 
     def __init__(self, custom_icons: dict[str, str] | None = None):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -225,8 +228,19 @@ class ShortcutIconLoader:
             self._shell = win32com.client.Dispatch("WScript.Shell")
         except Exception:
             self._shell = None
-        self._mem_cache: dict[str, QPixmap] = {}
+        self._mem_cache: OrderedDict[str, QPixmap] = OrderedDict()
         self._custom_icons: dict[str, str] = {k.lower(): v for k, v in (custom_icons or {}).items()}
+
+    def _put_mem_cache(self, key: str, pm: QPixmap):
+        if key in self._mem_cache:
+            self._mem_cache.move_to_end(key)
+        self._mem_cache[key] = pm
+        while len(self._mem_cache) > self.MAX_MEM_CACHE:
+            self._mem_cache.popitem(last=False)
+
+    def trim_mem_cache(self):
+        """Drop in-memory cached pixmaps while keeping persistent disk PNGs intact."""
+        self._mem_cache.clear()
 
     def set_custom_icons(self, custom_icons: dict[str, str]):
         self._custom_icons = {k.lower(): v for k, v in (custom_icons or {}).items()}
@@ -309,13 +323,14 @@ class ShortcutIconLoader:
 
         cache_key = f"{str(item_path).lower()}:{size}:{custom_fname if has_custom else ''}"
         if cache_key in self._mem_cache:
+            self._mem_cache.move_to_end(cache_key)
             return self._mem_cache[cache_key]
 
         if has_custom and custom_path is not None:
             pm = QPixmap(str(custom_path))
             if not pm.isNull():
                 scaled = pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                self._mem_cache[cache_key] = scaled
+                self._put_mem_cache(cache_key, scaled)
                 return scaled
 
         # Live empty / full icon state for Recycle Bin shortcuts (unless user set a custom icon)
@@ -323,12 +338,13 @@ class ShortcutIconLoader:
             has_items, _, _ = query_recycle_bin_state()
             rb_key = f"__recycle_bin__:{'full' if has_items else 'empty'}:{size}"
             if rb_key in self._mem_cache:
+                self._mem_cache.move_to_end(rb_key)
                 return self._mem_cache[rb_key]
             res_id = -54 if has_items else -55
             pm = _extract_hicon_to_pixmap(r"C:\Windows\System32\imageres.dll", res_id, 128)
             if not pm.isNull():
                 scaled = pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                self._mem_cache[rb_key] = scaled
+                self._put_mem_cache(rb_key, scaled)
                 return scaled
 
         try:
@@ -343,14 +359,14 @@ class ShortcutIconLoader:
             pm = QPixmap(str(cache_file))
             if not pm.isNull():
                 scaled = pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                self._mem_cache[cache_key] = scaled
+                self._put_mem_cache(cache_key, scaled)
                 return scaled
 
         pm = self._extract_fresh(item_path)
         if not pm.isNull():
             pm.save(str(cache_file), "PNG")
             scaled = pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self._mem_cache[cache_key] = scaled
+            self._put_mem_cache(cache_key, scaled)
             return scaled
 
         return QPixmap()

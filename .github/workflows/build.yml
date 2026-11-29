@@ -53,6 +53,16 @@ jobs:
             --exclude-module PySide6.QtPdf `
             --exclude-module PySide6.QtMultimedia `
             --exclude-module PySide6.QtNetwork `
+            --exclude-module PySide6.QtSvg `
+            --exclude-module PySide6.QtSvgWidgets `
+            --exclude-module PySide6.QtOpenGL `
+            --exclude-module PySide6.QtOpenGLWidgets `
+            --exclude-module PySide6.QtSql `
+            --exclude-module PySide6.QtDBus `
+            --exclude-module PySide6.QtTest `
+            --exclude-module PySide6.QtPrintSupport `
+            --exclude-module PySide6.QtConcurrent `
+            --exclude-module PySide6.QtXml `
             --exclude-module PIL --exclude-module fontTools --exclude-module brotli `
             --exclude-module tkinter --exclude-module unittest `
             src/main.py
@@ -63,6 +73,29 @@ jobs:
           $hash = (Get-FileHash dist/AuroraDesktop.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  AuroraDesktop.exe" | Out-File -Encoding utf8NoBOM dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $lines = Get-Content -Path "CHANGELOG.md" -Encoding UTF8
+          $out = New-Object System.Collections.Generic.List[string]
+          $capture = $false
+          foreach ($line in $lines) {
+            if ($line -match ("^##\s+" + [regex]::Escape($tag) + "\b")) {
+              $capture = $true
+            } elseif ($capture -and $line -match "^##\s+v") {
+              break
+            }
+            if ($capture) { $out.Add($line) }
+          }
+          if ($out.Count -eq 0) {
+            $out.Add("## $tag")
+            $out.Add("")
+            $out.Add("See [CHANGELOG.md](CHANGELOG.md) for full release notes.")
+          }
+          $out -join "`n" | Out-File -Encoding utf8NoBOM dist/RELEASE_NOTES.md
 
       - uses: actions/upload-artifact@v4
         with:
@@ -75,6 +108,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
           files: |
             dist/AuroraDesktop.exe

@@ -275,6 +275,7 @@ class AuroraSpotlightOverlay(QWidget):
         font_maker,
         theme_provider,
         settings_callback=None,
+        file_search_callback=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -285,13 +286,17 @@ class AuroraSpotlightOverlay(QWidget):
         self._make_font = font_maker
         self._theme_provider = theme_provider
         self._settings_cb = settings_callback
+        self._file_search_cb = file_search_callback
 
         self._acrylic_ready = False
         self._start_menu_cache: list[tuple[str, Path]] = []
         self._phase = 0.0
+        self._files_pill_rect = QRectF(self.WIDTH - 102.0, 18.0, 44.0, 22.0)
+        self._hover_files_pill = False
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
         self.setFixedWidth(self.WIDTH)
 
         root_layout = QVBoxLayout(self)
@@ -302,7 +307,7 @@ class AuroraSpotlightOverlay(QWidget):
         top_bar = QWidget(self)
         top_bar.setFixedHeight(self.INPUT_BAR_H)
         top_row = QHBoxLayout(top_bar)
-        top_row.setContentsMargins(50, 10, 18, 10)
+        top_row.setContentsMargins(50, 10, 112 if file_search_callback else 60, 10)
 
         self.input = QLineEdit(top_bar)
         self.input.setPlaceholderText("搜索应用、PDF、图片、拼音首字母 (如 wx / wyy)，或直接输入算式...")
@@ -325,10 +330,10 @@ class AuroraSpotlightOverlay(QWidget):
         root_layout.addWidget(top_bar)
         root_layout.addWidget(self.result_list)
 
-        # Flowing aurora border shimmer timer while Spotlight is visible (matched to high refresh)
+        # Flowing aurora border shimmer timer while Spotlight is visible (60fps)
         self._shimmer_timer = QTimer(self)
         self._shimmer_timer.setTimerType(Qt.PreciseTimer)
-        self._shimmer_timer.setInterval(8)
+        self._shimmer_timer.setInterval(16)
         self._shimmer_timer.timeout.connect(self._tick_shimmer)
 
         # 240Hz Fade entrance animation
@@ -336,9 +341,6 @@ class AuroraSpotlightOverlay(QWidget):
         self._fade_anim.setDuration(140)
         self._fade_anim.setEasingCurve(QEasingCurve.OutQuart)
         self._fade_anim.valueChanged.connect(lambda v: self.setWindowOpacity(float(v)))
-
-        # Lazily index Windows Start Menu shortcuts in background after 1.5s
-        QTimer.singleShot(1500, self._index_start_menu)
 
     def _tick_shimmer(self):
         self._phase = (self._phase + 0.025) % (math.pi * 2)
@@ -370,6 +372,8 @@ class AuroraSpotlightOverlay(QWidget):
             self.summon()
 
     def summon(self):
+        if not self._start_menu_cache:
+            self._index_start_menu()
         self.input.clear()
         self._on_query_changed("")
         self._recenter_and_resize()
@@ -392,6 +396,7 @@ class AuroraSpotlightOverlay(QWidget):
 
     def dismiss(self):
         self._shimmer_timer.stop()
+        self.result_list.set_entries([])
         self.hide()
 
     def _recenter_and_resize(self):
@@ -427,6 +432,26 @@ class AuroraSpotlightOverlay(QWidget):
                     )
                 return True
         return super().eventFilter(obj, event)
+
+    def mouseMoveEvent(self, event):
+        if self._file_search_cb:
+            hov = self._files_pill_rect.contains(event.position())
+            if hov != self._hover_files_pill:
+                self._hover_files_pill = hov
+                self.setCursor(Qt.PointingHandCursor if hov else Qt.ArrowCursor)
+                self.update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if (
+            event.button() == Qt.LeftButton
+            and self._file_search_cb
+            and self._files_pill_rect.contains(event.position())
+        ):
+            self.dismiss()
+            self._file_search_cb()
+            return
+        super().mouseReleaseEvent(event)
 
     def changeEvent(self, event):
         if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
@@ -640,7 +665,15 @@ class AuroraSpotlightOverlay(QWidget):
         painter.drawEllipse(QPointF(ix, iy), 6.8, 6.8)
         painter.drawLine(QPointF(ix + 5.0, iy + 5.0), QPointF(ix + 10.2, iy + 10.2))
 
-        # Subtle 'ESC' shortcut badge on right of input bar
+        # Optional '文件' switcher pill + 'ESC' shortcut badge on right of input bar
+        if self._file_search_cb:
+            painter.setBrush(QColor(255, 255, 255, 34 if self._hover_files_pill else 16))
+            painter.setPen(QPen(QColor(255, 255, 255, 62 if self._hover_files_pill else 34), 1.0))
+            painter.drawRoundedRect(self._files_pill_rect, 6.0, 6.0)
+            painter.setFont(self._make_font(10, QFont.DemiBold, 0.2))
+            painter.setPen(QColor(220, 236, 255, 225 if self._hover_files_pill else 175))
+            painter.drawText(self._files_pill_rect, Qt.AlignCenter, "文件")
+
         esc_rect = QRectF(self.width() - 52.0, 18.0, 34.0, 22.0)
         painter.setBrush(QColor(255, 255, 255, 16))
         painter.setPen(QPen(QColor(255, 255, 255, 34), 1.0))

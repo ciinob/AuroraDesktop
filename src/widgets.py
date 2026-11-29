@@ -217,34 +217,48 @@ PRIORITY_ORDER = {
 
 MENU_QSS = """
 QMenu {
-    background-color: rgba(14, 20, 36, 245);
-    color: rgba(248, 250, 255, 244);
-    border: 1px solid rgba(255, 255, 255, 38);
-    border-radius: 11px;
+    background-color: rgba(12, 19, 36, 248);
+    color: #eef2ff;
+    border: 1px solid rgba(255, 255, 255, 34);
+    border-radius: 12px;
     padding: 6px 5px;
     font-family: "Inter", "Noto Sans SC", "Microsoft YaHei UI";
     font-size: 12px;
     font-weight: 500;
 }
 QMenu::item {
-    padding: 6px 22px 6px 14px;
-    border-radius: 7px;
+    padding: 7px 26px 7px 14px;
+    border-radius: 8px;
     margin: 1px 4px;
+    border: 1px solid transparent;
 }
 QMenu::item:selected {
-    background-color: rgba(45, 212, 191, 58);
+    background-color: rgba(45, 212, 191, 48);
+    border: 1px solid rgba(45, 212, 191, 95);
     color: #ffffff;
+}
+QMenu::item:disabled {
+    color: #64748b;
+    background-color: transparent;
+}
+QMenu::indicator {
+    width: 14px;
+    height: 14px;
+    margin-left: 6px;
+}
+QMenu::right-arrow {
+    margin-right: 6px;
 }
 QMenu::separator {
     height: 1px;
-    background: rgba(255, 255, 255, 22);
+    background: rgba(255, 255, 255, 18);
     margin: 5px 10px;
 }
 """
 
 DIALOG_QSS = """
 QDialog, QMessageBox, QInputDialog {
-    background-color: #101728;
+    background-color: #0c1324;
     color: #f1f5f9;
     font-family: "Inter", "Noto Sans SC", "Microsoft YaHei UI";
     font-size: 13px;
@@ -254,34 +268,39 @@ QLabel {
     font-weight: 500;
 }
 QLineEdit, QComboBox {
-    background-color: #1a243b;
+    background-color: #131d33;
     color: #ffffff;
-    border: 1px solid rgba(45, 212, 191, 110);
+    border: 1px solid rgba(148, 163, 184, 58);
     border-radius: 8px;
     padding: 7px 10px;
     font-family: "Inter", "Noto Sans SC", "Microsoft YaHei UI";
     font-size: 13px;
+}
+QLineEdit:focus, QComboBox:focus {
+    border: 1px solid rgba(45, 212, 191, 175);
 }
 QComboBox::drop-down {
     border: none;
     width: 24px;
 }
 QComboBox QAbstractItemView {
-    background-color: #162036;
+    background-color: #131d33;
     color: #f8fafc;
-    selection-background-color: rgba(45, 212, 191, 70);
-    border: 1px solid rgba(45, 212, 191, 100);
+    selection-background-color: rgba(45, 212, 191, 68);
+    border: 1px solid rgba(45, 212, 191, 110);
+    outline: 0;
 }
 QPushButton {
-    background-color: #1e293b;
+    background-color: #19243b;
     color: #e2e8f0;
-    border: 1px solid rgba(255, 255, 255, 35);
+    border: 1px solid rgba(255, 255, 255, 28);
     border-radius: 8px;
     padding: 6px 16px;
     font-weight: 500;
 }
 QPushButton:hover {
-    background-color: #28354d;
+    background-color: #23324f;
+    border: 1px solid rgba(45, 212, 191, 95);
 }
 QPushButton#primaryBtn {
     background-color: #14b8a6;
@@ -291,6 +310,15 @@ QPushButton#primaryBtn {
 }
 QPushButton#primaryBtn:hover {
     background-color: #2dd4bf;
+}
+QPushButton#dangerBtn {
+    background-color: rgba(239, 68, 68, 28);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 90);
+}
+QPushButton#dangerBtn:hover {
+    background-color: rgba(239, 68, 68, 55);
+    color: #ffffff;
 }
 """
 
@@ -406,12 +434,12 @@ class NewCapsuleDialog(QDialog):
 
 
 def make_apple_font(pixel_size: int, weight: QFont.Weight = QFont.Medium, letter_spacing: float = 0.0) -> QFont:
-    """Create Apple SF Pro + PingFang style font stack (Inter + Noto Sans SC)."""
+    """Create Apple SF Pro + PingFang style font stack (Inter + Microsoft YaHei UI)."""
     font = QFont()
-    font.setFamilies(["Inter", "Noto Sans SC Medium", "Noto Sans SC", "Microsoft YaHei UI"])
+    font.setFamilies(["Inter", "Microsoft YaHei UI"])
     font.setPixelSize(pixel_size)
     font.setWeight(weight)
-    font.setHintingPreference(QFont.PreferNoHinting)
+    font.setHintingPreference(QFont.PreferDefaultHinting)
     font.setStyleStrategy(QFont.PreferAntialias)
     if letter_spacing != 0.0:
         font.setLetterSpacing(QFont.AbsoluteSpacing, letter_spacing)

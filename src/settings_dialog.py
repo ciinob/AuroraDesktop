@@ -1,19 +1,20 @@
 # -*- coding: utf-8 -*-
 """Aurora Desktop Settings Center.
 
-Centralized macOS / VisionOS-inspired dark glass settings window covering:
-  1. General & Startup (auto-start, desktop double-click stealth, position lock, layout actions, updates)
-  2. Capsules & Groups (create, rename, switch bar/card kind, reorder up/down, delete, open folder)
-  3. Custom Icons & Items (per-shortcut custom PNG/ICO/EXE icon override, preview, rename, move, cache reset)
-  4. Global Hotkeys (interactive shortcut recorder with conflict detection + Double-Ctrl toggle)
-  5. Appearance, Clock & Taskbar (aurora themes, glass opacity, artistic clock styles/scale, native taskbar modes)
+Centralized VisionOS / macOS-inspired dark glass settings window covering:
+  1. General & Performance (desktop takeover, autostart, layout presets, live RAM cleaner, updates)
+  2. Desktop Widgets (media capsule, weather & city picker, quick memo, mouse battery, artistic clock)
+  3. Capsules & Groups (create, rename, switch bar/card/portal kind, reorder, delete, add items)
+  4. Custom Icons & Items (lazy-loaded high-DPI icon customizer, rename, move, cache reset)
+  5. Global Hotkeys (interactive shortcut recorder with conflict detection + Double-Ctrl toggle)
+  6. Appearance & Taskbar (visual theme swatch cards, segmented opacity/taskbar controls)
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -22,7 +23,6 @@ from PySide6.QtGui import (
     QKeyEvent,
     QLinearGradient,
     QPainter,
-    QPainterPath,
     QPen,
     QPixmap,
 )
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -43,7 +44,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -72,14 +72,46 @@ if TYPE_CHECKING:
 
 SETTINGS_QSS = """
 QWidget#SettingsRoot {
-    background-color: #0b1120;
+    background-color: #090f1d;
     color: #f1f5f9;
     font-family: "Inter", "Noto Sans SC", "Microsoft YaHei UI";
     font-size: 13px;
 }
 QFrame#Sidebar {
-    background-color: #0f172a;
-    border-right: 1px solid rgba(255, 255, 255, 20);
+    background-color: #0c1322;
+    border-right: 1px solid rgba(255, 255, 255, 18);
+}
+QLabel#VersionPill {
+    background-color: rgba(45, 212, 191, 28);
+    color: #5eead4;
+    border: 1px solid rgba(45, 212, 191, 80);
+    border-radius: 6px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 700;
+}
+QLabel#SidebarMemPill {
+    background-color: rgba(255, 255, 255, 10);
+    color: #cbd5e1;
+    border: 1px solid rgba(255, 255, 255, 16);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 11px;
+    font-weight: 500;
+}
+QPushButton.quickBtn {
+    background-color: #141f35;
+    color: #dbeafe;
+    border: 1px solid rgba(255, 255, 255, 20);
+    border-radius: 8px;
+    padding: 6px 8px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton.quickBtn:hover {
+    background-color: #1c2b47;
+    border: 1px solid rgba(45, 212, 191, 105);
+    color: #ffffff;
 }
 QPushButton.navBtn {
     background-color: transparent;
@@ -92,23 +124,52 @@ QPushButton.navBtn {
     font-weight: 500;
 }
 QPushButton.navBtn:hover {
-    background-color: rgba(255, 255, 255, 10);
+    background-color: rgba(255, 255, 255, 9);
     color: #e2e8f0;
 }
 QPushButton.navBtn:checked {
-    background-color: rgba(45, 212, 191, 34);
-    border: 1px solid rgba(45, 212, 191, 110);
+    background-color: rgba(45, 212, 191, 30);
+    border: 1px solid rgba(45, 212, 191, 105);
     color: #5eead4;
     font-weight: 600;
 }
 QFrame.sectionCard {
-    background-color: #131c31;
-    border: 1px solid rgba(255, 255, 255, 20);
-    border-radius: 12px;
+    background-color: #11192c;
+    border: 1px solid rgba(255, 255, 255, 18);
+    border-radius: 14px;
+}
+QFrame.rowDivider {
+    background-color: rgba(255, 255, 255, 14);
+    max-height: 1px;
+    min-height: 1px;
+}
+QFrame#SegmentedWrap {
+    background-color: #0b1220;
+    border: 1px solid rgba(255, 255, 255, 18);
+    border-radius: 10px;
+}
+QPushButton.segBtn {
+    background-color: transparent;
+    color: #94a3b8;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton.segBtn:hover {
+    color: #e2e8f0;
+    background-color: rgba(255, 255, 255, 8);
+}
+QPushButton.segBtn:checked {
+    background-color: rgba(45, 212, 191, 36);
+    border: 1px solid rgba(45, 212, 191, 120);
+    color: #5eead4;
+    font-weight: 600;
 }
 QLabel.pageTitle {
     color: #f8fafc;
-    font-size: 20px;
+    font-size: 21px;
     font-weight: 700;
 }
 QLabel.pageSub {
@@ -118,7 +179,7 @@ QLabel.pageSub {
 QLabel.cardHeader {
     color: #5eead4;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 700;
 }
 QLabel.rowTitle {
     color: #f1f5f9;
@@ -128,6 +189,12 @@ QLabel.rowTitle {
 QLabel.rowDesc {
     color: #94a3b8;
     font-size: 11px;
+}
+QLabel.hkBadge {
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
 }
 QScrollArea {
     background: transparent;
@@ -142,75 +209,75 @@ QScrollBar:vertical {
     margin: 4px 1px;
 }
 QScrollBar::handle:vertical {
-    background: rgba(148, 163, 184, 70);
+    background: rgba(148, 163, 184, 65);
     border-radius: 3px;
     min-height: 28px;
 }
 QScrollBar::handle:vertical:hover {
-    background: rgba(45, 212, 191, 140);
+    background: rgba(45, 212, 191, 145);
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
 }
 QLineEdit, QComboBox {
-    background-color: #1a2640;
+    background-color: #162138;
     color: #f8fafc;
-    border: 1px solid rgba(148, 163, 184, 55);
+    border: 1px solid rgba(148, 163, 184, 48);
     border-radius: 8px;
     padding: 6px 10px;
     font-size: 13px;
 }
 QLineEdit:focus, QComboBox:focus {
-    border: 1px solid rgba(45, 212, 191, 165);
+    border: 1px solid rgba(45, 212, 191, 170);
 }
 QComboBox::drop-down {
     border: none;
     width: 24px;
 }
 QComboBox QAbstractItemView {
-    background-color: #162036;
+    background-color: #141e33;
     color: #f8fafc;
-    selection-background-color: rgba(45, 212, 191, 70);
-    border: 1px solid rgba(45, 212, 191, 100);
+    selection-background-color: rgba(45, 212, 191, 68);
+    border: 1px solid rgba(45, 212, 191, 110);
     outline: 0;
 }
 QListWidget {
-    background-color: #0f172a;
+    background-color: #0c1322;
     color: #e2e8f0;
-    border: 1px solid rgba(255, 255, 255, 20);
-    border-radius: 10px;
-    padding: 4px;
+    border: 1px solid rgba(255, 255, 255, 18);
+    border-radius: 12px;
+    padding: 5px;
     outline: 0;
 }
 QListWidget::item {
     border-radius: 8px;
-    padding: 7px 10px;
+    padding: 8px 10px;
     margin: 2px 2px;
 }
 QListWidget::item:hover {
-    background-color: rgba(255, 255, 255, 12);
+    background-color: rgba(255, 255, 255, 10);
 }
 QListWidget::item:selected {
-    background-color: rgba(45, 212, 191, 42);
+    background-color: rgba(45, 212, 191, 38);
     color: #ffffff;
     border: 1px solid rgba(45, 212, 191, 110);
 }
 QPushButton {
-    background-color: #1e293b;
+    background-color: #19243b;
     color: #e2e8f0;
-    border: 1px solid rgba(255, 255, 255, 30);
+    border: 1px solid rgba(255, 255, 255, 24);
     border-radius: 8px;
     padding: 6px 14px;
     font-weight: 500;
 }
 QPushButton:hover {
-    background-color: #28364f;
+    background-color: #243350;
     border: 1px solid rgba(45, 212, 191, 95);
 }
 QPushButton:disabled {
-    background-color: #151e30;
+    background-color: #131b2c;
     color: #64748b;
-    border: 1px solid rgba(255, 255, 255, 12);
+    border: 1px solid rgba(255, 255, 255, 10);
 }
 QPushButton#primaryBtn {
     background-color: #14b8a6;
@@ -222,19 +289,19 @@ QPushButton#primaryBtn:hover {
     background-color: #2dd4bf;
 }
 QPushButton#dangerBtn {
-    background-color: rgba(239, 68, 68, 28);
+    background-color: rgba(239, 68, 68, 24);
     color: #fca5a5;
-    border: 1px solid rgba(239, 68, 68, 90);
+    border: 1px solid rgba(239, 68, 68, 80);
 }
 QPushButton#dangerBtn:hover {
-    background-color: rgba(239, 68, 68, 55);
+    background-color: rgba(239, 68, 68, 52);
     color: #ffffff;
 }
 """
 
 
 class AuroraToggleSwitch(QWidget):
-    """Smooth iOS / VisionOS style pill toggle switch."""
+    """Smooth iOS / VisionOS style pill toggle switch with subtle active glow."""
     toggled = Signal(bool)
 
     def __init__(self, checked: bool = False, parent=None):
@@ -289,7 +356,8 @@ class AuroraToggleSwitch(QWidget):
             int(off_c.green() + (on_c.green() - off_c.green()) * p),
             int(off_c.blue() + (on_c.blue() - off_c.blue()) * p),
         )
-        painter.setPen(QPen(QColor(255, 255, 255, 30), 1.0))
+        bd_col = QColor(94, 234, 212, int(35 + 110 * p))
+        painter.setPen(QPen(bd_col, 1.0))
         painter.setBrush(bg)
         painter.drawRoundedRect(r, 11.0, 11.0)
 
@@ -298,6 +366,105 @@ class AuroraToggleSwitch(QWidget):
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor("#ffffff"))
         painter.drawEllipse(QRectF(kx, 3.0, knob_d, knob_d))
+
+
+class SegmentedPillControl(QFrame):
+    """Horizontal segmented pill selector for compact one-click choices."""
+
+    valueChanged = Signal(object)
+
+    def __init__(self, options: list[tuple[object, str]], parent=None):
+        super().__init__(parent)
+        self.setObjectName("SegmentedWrap")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(3)
+
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._buttons: list[tuple[object, QPushButton]] = []
+
+        for val, label in options:
+            btn = QPushButton(label)
+            btn.setProperty("class", "segBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            self._group.addButton(btn)
+            self._buttons.append((val, btn))
+            lay.addWidget(btn)
+            btn.clicked.connect(lambda _=False, v=val: self.valueChanged.emit(v))
+
+    def set_value(self, value: object, float_tol: float | None = None):
+        for val, btn in self._buttons:
+            matched = (
+                abs(float(val) - float(value)) < float_tol
+                if float_tol is not None and isinstance(val, (int, float)) and isinstance(value, (int, float))
+                else val == value
+            )
+            btn.blockSignals(True)
+            btn.setChecked(matched)
+            btn.blockSignals(False)
+
+
+class ThemeSwatchCard(QPushButton):
+    """Visual 3-stop Aurora gradient swatch card for selecting color themes."""
+
+    def __init__(self, theme_key: str, c1: QColor, c_mid: QColor, c2: QColor, label: str, parent=None):
+        super().__init__(parent)
+        self.theme_key = theme_key
+        self._c1 = QColor(c1)
+        self._c_mid = QColor(c_mid)
+        self._c2 = QColor(c2)
+        self._label = label
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(66)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        checked = self.isChecked()
+        hovered = self.underMouse()
+
+        if checked:
+            bg = QColor("#16233b")
+            bd = QColor(self._c1)
+            bd.setAlpha(220)
+            pen_w = 1.6
+        elif hovered:
+            bg = QColor("#141e33")
+            bd = QColor(255, 255, 255, 58)
+            pen_w = 1.1
+        else:
+            bg = QColor("#0d1424")
+            bd = QColor(255, 255, 255, 22)
+            pen_w = 1.0
+
+        painter.setBrush(bg)
+        painter.setPen(QPen(bd, pen_w))
+        painter.drawRoundedRect(rect, 11.0, 11.0)
+
+        # Gradient swatch pill on top
+        bar_rect = QRectF(12.0, 11.0, self.width() - 24.0, 14.0)
+        grad = QLinearGradient(bar_rect.topLeft(), bar_rect.topRight())
+        grad.setColorAt(0.0, self._c1)
+        grad.setColorAt(0.5, self._c_mid)
+        grad.setColorAt(1.0, self._c2)
+        painter.setBrush(grad)
+        painter.setPen(QPen(QColor(255, 255, 255, 45), 0.8))
+        painter.drawRoundedRect(bar_rect, 7.0, 7.0)
+
+        # Label + active check indicator
+        painter.setFont(make_apple_font(12, QFont.DemiBold if checked else QFont.Medium))
+        painter.setPen(QColor("#f8fafc") if checked else QColor("#cbd5e1"))
+        txt_rect = QRectF(12.0, 32.0, self.width() - 42.0, 24.0)
+        painter.drawText(txt_rect, Qt.AlignLeft | Qt.AlignVCenter, self._label)
+
+        if checked:
+            painter.setFont(make_apple_font(12, QFont.Bold))
+            painter.setPen(self._c1)
+            painter.drawText(QRectF(self.width() - 30.0, 32.0, 18.0, 24.0), Qt.AlignCenter, "✓")
 
 
 def _qt_key_to_token(key: int) -> str | None:
@@ -346,7 +513,7 @@ class HotkeyRecorderButton(QPushButton):
         super().__init__(parent)
         self._spec = spec
         self._recording = False
-        self.setMinimumWidth(168)
+        self.setMinimumWidth(164)
         self.setCursor(Qt.PointingHandCursor)
         self._refresh_text()
         self.clicked.connect(self._start_recording)
@@ -422,7 +589,6 @@ class HotkeyRecorderButton(QPushButton):
 
         is_fn = token.startswith("F") and token[1:].isdigit()
         if not parts and not is_fn:
-            # Require at least one modifier key for normal keys so typing is never hijacked
             self.setText("需包含 Ctrl / Alt / Shift / Win")
             event.accept()
             return
@@ -480,13 +646,20 @@ def _make_card(title: str = "") -> tuple[QFrame, QVBoxLayout]:
     card = QFrame()
     card.setProperty("class", "sectionCard")
     lay = QVBoxLayout(card)
-    lay.setContentsMargins(18, 15, 18, 15)
-    lay.setSpacing(12)
+    lay.setContentsMargins(18, 16, 18, 16)
+    lay.setSpacing(11)
     if title:
         hdr = QLabel(title)
         hdr.setProperty("class", "cardHeader")
         lay.addWidget(hdr)
     return card, lay
+
+
+def _add_divider(lay: QVBoxLayout):
+    div = QFrame()
+    div.setProperty("class", "rowDivider")
+    div.setFrameShape(QFrame.HLine)
+    lay.addWidget(div)
 
 
 def _make_setting_row(title: str, desc: str, right_widget: QWidget) -> QHBoxLayout:
@@ -516,27 +689,30 @@ def _wrap_scroll(content: QWidget) -> QScrollArea:
 
 
 class AuroraSettingsWindow(QWidget):
-    """Unified Settings Center for Aurora Desktop."""
+    """Unified Settings Center for Aurora Desktop (destroys itself cleanly on close)."""
 
     PAGE_INDEX = {
         "general": 0,
-        "groups": 1,
-        "icons": 2,
-        "hotkeys": 3,
-        "appearance": 4,
+        "widgets": 1,
+        "groups": 2,
+        "icons": 3,
+        "hotkeys": 4,
+        "appearance": 5,
     }
 
     def __init__(self, controller: AuroraController, parent=None):
         super().__init__(parent)
         self.ctrl = controller
         self._syncing = False
+        self._closed = False
+        self._icons_dirty = True
         self._selected_group_key: str = ""
         self._selected_item_path: Path | None = None
 
         self.setObjectName("SettingsRoot")
         self.setWindowTitle(f"Aurora Desktop · 极光桌面主控台 v{APP_VERSION}")
-        self.resize(920, 640)
-        self.setMinimumSize(840, 560)
+        self.resize(980, 670)
+        self.setMinimumSize(880, 580)
         self.setStyleSheet(SETTINGS_QSS)
 
         icon_file = ICON_ICO_PATH if ICON_ICO_PATH.exists() else ICON_PNG_PATH
@@ -550,7 +726,7 @@ class AuroraSettingsWindow(QWidget):
         # Left navigation sidebar
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(220)
+        sidebar.setFixedWidth(236)
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(14, 20, 14, 16)
         sb_lay.setSpacing(6)
@@ -559,34 +735,55 @@ class AuroraSettingsWindow(QWidget):
         brand_row.setSpacing(10)
         logo_lbl = QLabel()
         if ICON_PNG_PATH.exists():
-            pm = QPixmap(str(ICON_PNG_PATH)).scaled(34, 34, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            pm = QPixmap(str(ICON_PNG_PATH)).scaled(36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             logo_lbl.setPixmap(pm)
         brand_col = QVBoxLayout()
-        brand_col.setSpacing(1)
+        brand_col.setSpacing(3)
         b_title = QLabel("Aurora Desktop")
         b_title.setFont(make_apple_font(14, QFont.Bold))
         b_title.setStyleSheet("color: #f8fafc;")
-        b_ver = QLabel(f"极光桌面主控台 · v{APP_VERSION}")
-        b_ver.setStyleSheet("color: #5eead4; font-size: 11px; font-weight: 600;")
+        ver_row = QHBoxLayout()
+        ver_row.setContentsMargins(0, 0, 0, 0)
+        ver_row.setSpacing(6)
+        b_ver = QLabel(f"v{APP_VERSION}")
+        b_ver.setObjectName("VersionPill")
+        b_sub = QLabel("极光主控台")
+        b_sub.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        ver_row.addWidget(b_ver)
+        ver_row.addWidget(b_sub)
+        ver_row.addStretch(1)
         brand_col.addWidget(b_title)
-        brand_col.addWidget(b_ver)
+        brand_col.addLayout(ver_row)
         brand_row.addWidget(logo_lbl)
         brand_row.addLayout(brand_col, 1)
         sb_lay.addLayout(brand_row)
         sb_lay.addSpacing(8)
 
-        # Instant quick-action bar right inside the sidebar
-        qa_row = QHBoxLayout()
-        qa_row.setSpacing(6)
-        btn_qa_spot = QPushButton("🔍 搜索")
-        btn_qa_spot.setToolTip("呼出极光全局搜索 (双击 Ctrl / Alt+S)")
+        # Balanced two-row quick actions (prevents label clipping)
+        qa_row1 = QHBoxLayout()
+        qa_row1.setSpacing(6)
+        btn_qa_spot = QPushButton("🔍 应用搜索")
+        btn_qa_spot.setProperty("class", "quickBtn")
+        btn_qa_spot.setCursor(Qt.PointingHandCursor)
+        btn_qa_spot.setToolTip("呼出极光应用搜索 (双击 Ctrl / Alt+S)")
         btn_qa_spot.clicked.connect(self.ctrl.spotlight.toggle_spotlight)
-        self.btn_qa_vis = QPushButton("🙈 隐藏卡片")
+
+        btn_qa_files = QPushButton("📂 文件秒搜")
+        btn_qa_files.setProperty("class", "quickBtn")
+        btn_qa_files.setCursor(Qt.PointingHandCursor)
+        btn_qa_files.setToolTip("呼出全盘文件秒搜 (Alt+F)")
+        btn_qa_files.clicked.connect(self.ctrl.toggle_file_search)
+
+        qa_row1.addWidget(btn_qa_spot, 1)
+        qa_row1.addWidget(btn_qa_files, 1)
+        sb_lay.addLayout(qa_row1)
+
+        self.btn_qa_vis = QPushButton("🙈 隐藏桌面卡片")
+        self.btn_qa_vis.setProperty("class", "quickBtn")
+        self.btn_qa_vis.setCursor(Qt.PointingHandCursor)
         self.btn_qa_vis.setToolTip("一键隐藏或恢复桌面上的所有极光胶囊")
         self.btn_qa_vis.clicked.connect(self._on_toggle_desktop_cards)
-        qa_row.addWidget(btn_qa_spot, 1)
-        qa_row.addWidget(self.btn_qa_vis, 1)
-        sb_lay.addLayout(qa_row)
+        sb_lay.addWidget(self.btn_qa_vis)
         sb_lay.addSpacing(8)
 
         self._nav_group = QButtonGroup(self)
@@ -594,11 +791,12 @@ class AuroraSettingsWindow(QWidget):
         self._nav_buttons: list[QPushButton] = []
 
         nav_specs = [
-            ("⚡  常规与开机自启", 0),
-            ("🧊  胶囊分组增删", 1),
-            ("🎨  图标自定义", 2),
-            ("⌨️  全局热键设置", 3),
-            ("✨  外观 · 时钟 · 任务栏", 4),
+            ("⚡  常规与性能", 0),
+            ("🧩  桌面组件", 1),
+            ("🧊  胶囊分组", 2),
+            ("🎨  图标自定义", 3),
+            ("⌨️  全局热键", 4),
+            ("✨  外观与任务栏", 5),
         ]
         for label, idx in nav_specs:
             btn = QPushButton(label)
@@ -610,24 +808,32 @@ class AuroraSettingsWindow(QWidget):
             sb_lay.addWidget(btn)
 
         sb_lay.addStretch(1)
-        foot_hint = QLabel("点右上角 × 关闭窗口后\n胶囊与任务栏继续后台运行")
+
+        self.lbl_sidebar_mem = QLabel("🧠 内存占用：-- MB")
+        self.lbl_sidebar_mem.setObjectName("SidebarMemPill")
+        sb_lay.addWidget(self.lbl_sidebar_mem)
+
+        foot_hint = QLabel("关闭本窗口即彻底释放界面内存\n桌面胶囊与任务栏持续低功耗运行")
         foot_hint.setStyleSheet("color: #64748b; font-size: 11px;")
         sb_lay.addWidget(foot_hint)
         sb_lay.addSpacing(4)
+
         btn_quit_app = QPushButton("🚪 完全退出程序")
         btn_quit_app.setObjectName("dangerBtn")
+        btn_quit_app.setCursor(Qt.PointingHandCursor)
         btn_quit_app.clicked.connect(self.ctrl.quit_app)
         sb_lay.addWidget(btn_quit_app)
 
         # Right stacked pages
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_general_page())
+        self.stack.addWidget(self._build_widgets_page())
         self.stack.addWidget(self._build_groups_page())
         self.stack.addWidget(self._build_icons_page())
         self.stack.addWidget(self._build_hotkeys_page())
         self.stack.addWidget(self._build_appearance_page())
 
-        self._nav_group.idClicked.connect(self.stack.setCurrentIndex)
+        self._nav_group.idClicked.connect(self._on_nav_clicked)
         self._nav_buttons[0].setChecked(True)
 
         root.addWidget(sidebar)
@@ -637,12 +843,47 @@ class AuroraSettingsWindow(QWidget):
         self.ctrl.update_checker.checkStarted.connect(self._on_upd_started)
         self.ctrl.update_checker.checkFinished.connect(self._on_upd_finished)
 
+        self._mem_timer = QTimer(self)
+        self._mem_timer.setInterval(2500)
+        self._mem_timer.timeout.connect(self._refresh_memory_labels)
+
         self._center_on_screen()
         self.refresh_all()
 
     def showEvent(self, event):
         super().showEvent(event)
         apply_dark_title_bar(int(self.winId()))
+        self._refresh_memory_labels()
+        if not self._mem_timer.isActive():
+            self._mem_timer.start()
+
+    def hideEvent(self, event):
+        self._mem_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        if not self._closed:
+            self._closed = True
+            self._mem_timer.stop()
+            for sig, slot in (
+                (self.ctrl.stateChanged, self.refresh_all),
+                (self.ctrl.update_checker.checkStarted, self._on_upd_started),
+                (self.ctrl.update_checker.checkFinished, self._on_upd_finished),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            if hasattr(self, "item_list"):
+                self.item_list.clear()
+            self.ctrl._on_settings_closed()
+            self.deleteLater()
+        super().closeEvent(event)
+
+    def _on_nav_clicked(self, idx: int):
+        self.stack.setCurrentIndex(idx)
+        if idx == self.PAGE_INDEX["icons"] and self._icons_dirty:
+            self._refresh_icons_page()
 
     def _center_on_screen(self):
         scr = QGuiApplication.primaryScreen()
@@ -664,7 +905,7 @@ class AuroraSettingsWindow(QWidget):
             self._focus_specific_item(target)
 
     # =========================================================================
-    # Page 1: General & Startup
+    # Page 0: General & Performance
     # =========================================================================
     def _build_general_page(self) -> QWidget:
         page = QWidget()
@@ -672,9 +913,9 @@ class AuroraSettingsWindow(QWidget):
         lay.setContentsMargins(28, 24, 28, 24)
         lay.setSpacing(16)
 
-        t = QLabel("常规与启动")
+        t = QLabel("常规与性能")
         t.setProperty("class", "pageTitle")
-        s = QLabel("集中管理开机自启、桌面交互手势、布局重排与版本检查")
+        s = QLabel("集中管理开机自启、桌面交互手势、布局预设、后台内存优化与版本更新")
         s.setProperty("class", "pageSub")
         lay.addWidget(t)
         lay.addWidget(s)
@@ -686,60 +927,48 @@ class AuroraSettingsWindow(QWidget):
         )
         l_boot.addLayout(_make_setting_row(
             "✨ 接管纯净桌面（隐藏 Windows 原生桌面图标）",
-            "一键隐藏原本杂乱的系统桌面图标，壁纸 100% 纯净通透（绝不删改文件；关闭此开关或退出程序时自动无损还原）",
+            "一键隐藏原本杂乱的系统桌面图标，壁纸 100% 纯净通透（关闭或退出时自动无损还原）",
             self.sw_hide_desk_icons,
         ))
+        _add_divider(l_boot)
 
         self.sw_autorun = AuroraToggleSwitch()
         self.sw_autorun.toggled.connect(self._on_autorun_toggled)
         l_boot.addLayout(_make_setting_row(
             "开机自动启动",
-            "登录 Windows 时自动在后台启动 Aurora Desktop，并同步写入任务管理器启动项批准标志",
+            "登录 Windows 时静默后台启动 Aurora Desktop，并写入任务管理器批准标志",
             self.sw_autorun,
         ))
+        _add_divider(l_boot)
 
         self.sw_dbl_hide = AuroraToggleSwitch()
         self.sw_dbl_hide.toggled.connect(lambda v: not self._syncing and self.ctrl.set_double_click_hide(v))
         l_boot.addLayout(_make_setting_row(
             "双击桌面空白处一键隐身",
-            "在壁纸空白区域双击鼠标左键时淡出隐藏全部极光卡片，再次双击立即恢复",
+            "在壁纸空白区域双击左键淡出隐藏全部卡片，再次双击立即恢复",
             self.sw_dbl_hide,
         ))
+        _add_divider(l_boot)
 
         self.sw_lock_pos = AuroraToggleSwitch()
         self.sw_lock_pos.toggled.connect(lambda v: not self._syncing and self.ctrl.set_lock_positions(v))
         l_boot.addLayout(_make_setting_row(
             "锁定桌面胶囊卡片位置",
-            "防止日常点击时误拖拽移动胶囊卡片（仍支持卡片展开、卷起与内部图标拖拽）",
+            "防止日常点击时误拖拽移动卡片（仍支持展开、卷起与内部图标拖拽）",
             self.sw_lock_pos,
         ))
+        _add_divider(l_boot)
 
         self.sw_smart_guides = AuroraToggleSwitch()
         self.sw_smart_guides.toggled.connect(lambda v: not self._syncing and self.ctrl.set_smart_guides_enabled(v))
         l_boot.addLayout(_make_setting_row(
             "拖动时显示智能参考线与磁吸对齐",
-            "拖动胶囊、卡片、速记或时钟时自动磁吸边缘/中线/标准间距并显示极光预览（按住 Alt 可临时禁用吸附）",
+            "拖动胶囊、卡片或时钟时自动磁吸对齐并显示辅助标尺（按住 Alt 临时禁用吸附）",
             self.sw_smart_guides,
-        ))
-
-        self.sw_memo = AuroraToggleSwitch()
-        self.sw_memo.toggled.connect(lambda v: not self._syncing and self.ctrl.set_show_memo(v))
-        l_boot.addLayout(_make_setting_row(
-            "显示极光速记便签卡 (Quick Memo)",
-            "在胶囊瀑布流末尾挂载一张实时自动保存的毛玻璃桌面速记便签",
-            self.sw_memo,
-        ))
-
-        self.sw_media_capsule = AuroraToggleSwitch()
-        self.sw_media_capsule.toggled.connect(lambda v: not self._syncing and self.ctrl.set_show_media_capsule(v))
-        l_boot.addLayout(_make_setting_row(
-            "显示极光媒体播放胶囊 (Windows SMTC)",
-            "自动识别网易云 / Apple Music / Spotify / 浏览器播放状态，提取专辑封面极光背光并支持悬停切歌、滚轮切源",
-            self.sw_media_capsule,
         ))
         lay.addWidget(c_boot)
 
-        c_layout, l_layout = _make_card("📐 布局预设与桌面快捷方式同步")
+        c_layout, l_layout = _make_card("📐 布局预设与快捷方式同步")
         preset_row = QHBoxLayout()
         preset_row.setSpacing(8)
         self.combo_layout_preset = QComboBox()
@@ -784,9 +1013,30 @@ class AuroraSettingsWindow(QWidget):
         l_layout.addLayout(btn_row2)
         lay.addWidget(c_layout)
 
+        c_perf, l_perf = _make_card("⚡ 内存占用与后台性能")
+        self.btn_opt_memory = QPushButton("🧹 立即释放内存")
+        self.btn_opt_memory.setObjectName("primaryBtn")
+        self.btn_opt_memory.clicked.connect(self._on_optimize_memory)
+
+        mem_txt_col = QVBoxLayout()
+        mem_txt_col.setSpacing(2)
+        self.lbl_mem_title = QLabel("当前进程内存：正在采样...")
+        self.lbl_mem_title.setProperty("class", "rowTitle")
+        self.lbl_mem_detail = QLabel("全盘文件索引采用按需构建与 60s 闲置自动回收，关闭主控台也会立刻释放界面内存")
+        self.lbl_mem_detail.setProperty("class", "rowDesc")
+        self.lbl_mem_detail.setWordWrap(True)
+        mem_txt_col.addWidget(self.lbl_mem_title)
+        mem_txt_col.addWidget(self.lbl_mem_detail)
+
+        mem_row = QHBoxLayout()
+        mem_row.setSpacing(14)
+        mem_row.addLayout(mem_txt_col, 1)
+        mem_row.addWidget(self.btn_opt_memory, 0, Qt.AlignVCenter)
+        l_perf.addLayout(mem_row)
+        lay.addWidget(c_perf)
+
         c_about, l_about = _make_card("📦 版本与数据存储")
         self.btn_check_update = QPushButton("🔄 检查新版本")
-        self.btn_check_update.setObjectName("primaryBtn")
         self.btn_check_update.clicked.connect(self.ctrl.update_checker.check)
         l_about.addLayout(_make_setting_row(
             f"当前版本：v{APP_VERSION}",
@@ -796,6 +1046,25 @@ class AuroraSettingsWindow(QWidget):
         lay.addWidget(c_about)
         lay.addStretch(1)
         return _wrap_scroll(page)
+
+    def _refresh_memory_labels(self):
+        if self._closed:
+            return
+        ws, priv = self.ctrl.get_memory_stats_mb()
+        if hasattr(self, "lbl_sidebar_mem"):
+            self.lbl_sidebar_mem.setText(f"🧠 专用 {priv:.1f} MB · 工作集 {ws:.1f} MB")
+        if hasattr(self, "lbl_mem_title"):
+            self.lbl_mem_title.setText(f"当前后台占用：专用内存 {priv:.1f} MB  ·  工作集 {ws:.1f} MB")
+
+    def _on_optimize_memory(self):
+        ws_before, priv_before = self.ctrl.get_memory_stats_mb()
+        ws_after, priv_after = self.ctrl.optimize_memory()
+        self._refresh_memory_labels()
+        if hasattr(self, "lbl_mem_detail"):
+            self.lbl_mem_detail.setText(
+                f"优化完成：专用内存 {priv_before:.1f} → {priv_after:.1f} MB，"
+                f"工作集 {ws_before:.1f} → {ws_after:.1f} MB"
+            )
 
     def _on_autorun_toggled(self, val: bool):
         if self._syncing:
@@ -812,12 +1081,175 @@ class AuroraSettingsWindow(QWidget):
         box.exec()
 
     def _on_upd_started(self):
+        if self._closed:
+            return
         self.btn_check_update.setEnabled(False)
         self.btn_check_update.setText("⏳ 正在检查...")
 
     def _on_upd_finished(self):
+        if self._closed:
+            return
         self.btn_check_update.setEnabled(True)
         self.btn_check_update.setText("🔄 检查新版本")
+
+    # =========================================================================
+    # Page 1: Desktop Widgets & Artistic Clock
+    # =========================================================================
+    def _build_widgets_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(28, 24, 28, 24)
+        lay.setSpacing(16)
+
+        t = QLabel("桌面组件与时钟")
+        t.setProperty("class", "pageTitle")
+        s = QLabel("按需开启桌面小组件（关闭的组件不会占用后台线程与渲染资源）")
+        s.setProperty("class", "pageSub")
+        lay.addWidget(t)
+        lay.addWidget(s)
+
+        c_wid, l_wid = _make_card("🧩 媒体 · 天气 · 便签 · 任务栏电量")
+        self.sw_media_capsule = AuroraToggleSwitch()
+        self.sw_media_capsule.toggled.connect(lambda v: not self._syncing and self.ctrl.set_show_media_capsule(v))
+        l_wid.addLayout(_make_setting_row(
+            "🎵 极光媒体播放胶囊 (Windows SMTC)",
+            "识别网易云 / Apple Music / Spotify / 浏览器播放状态，专辑封面自适应极光背光与灵动岛展开",
+            self.sw_media_capsule,
+        ))
+        _add_divider(l_wid)
+
+        self.sw_weather_widget = AuroraToggleSwitch()
+        self.sw_weather_widget.toggled.connect(lambda v: not self._syncing and self.ctrl.set_show_weather_widget(v))
+        l_wid.addLayout(_make_setting_row(
+            "🌤 极光天气小组件 (Weather)",
+            "Apple 液态玻璃风格实时天气卡，提供未来 6 小时逐时预报与离线缓存",
+            self.sw_weather_widget,
+        ))
+
+        city_wrap = QWidget()
+        city_lay = QHBoxLayout(city_wrap)
+        city_lay.setContentsMargins(0, 0, 0, 0)
+        city_lay.setSpacing(8)
+        self.lbl_weather_city = QLabel("当前：--")
+        self.lbl_weather_city.setStyleSheet("color: #5eead4; font-weight: 600;")
+        self.btn_pick_city = QPushButton("📍 切换城市...")
+        self.btn_pick_city.clicked.connect(self._on_pick_weather_city)
+        city_lay.addWidget(self.lbl_weather_city)
+        city_lay.addWidget(self.btn_pick_city)
+        l_wid.addLayout(_make_setting_row(
+            "天气城市定位",
+            "支持全国城市中文/拼音即时搜索与中国气象局直连",
+            city_wrap,
+        ))
+        _add_divider(l_wid)
+
+        self.sw_memo = AuroraToggleSwitch()
+        self.sw_memo.toggled.connect(lambda v: not self._syncing and self.ctrl.set_show_memo(v))
+        l_wid.addLayout(_make_setting_row(
+            "📝 极光速记便签卡 (Quick Memo)",
+            "在胶囊瀑布流末尾挂载一张实时自动保存的毛玻璃桌面速记便签",
+            self.sw_memo,
+        ))
+        _add_divider(l_wid)
+
+        self.sw_mouse_battery_tray = AuroraToggleSwitch()
+        self.sw_mouse_battery_tray.toggled.connect(lambda v: not self._syncing and self.ctrl.set_show_mouse_battery_tray(v))
+        l_wid.addLayout(_make_setting_row(
+            "🖱️ 任务栏右侧显示鼠标电量",
+            "在 Windows 任务栏右下角托盘实时显示罗技 G HUB / 蓝牙鼠标剩余电量",
+            self.sw_mouse_battery_tray,
+        ))
+        lay.addWidget(c_wid)
+
+        # Clock card
+        c_clk, l_clk = _make_card("🕒 右上角高定艺术桌面时钟")
+        self.sw_clk_en = AuroraToggleSwitch()
+        self.sw_clk_en.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_enabled(v))
+        l_clk.addLayout(_make_setting_row(
+            "启用桌面艺术时钟",
+            "替代 Rainmeter，无秒针模式下每分钟仅重绘一次，零后台负担",
+            self.sw_clk_en,
+        ))
+        _add_divider(l_clk)
+
+        self.combo_clk_style = QComboBox()
+        for s_key, s_lbl in CLOCK_STYLES.items():
+            self.combo_clk_style.addItem(s_lbl, s_key)
+        self.combo_clk_style.currentIndexChanged.connect(
+            lambda: not self._syncing and self.ctrl.clock_widget._set_style(str(self.combo_clk_style.currentData()))
+        )
+        l_clk.addLayout(_make_setting_row("时钟字体排版风格", "8 款手工调校中西文字体排版，切换时平滑交叉淡入", self.combo_clk_style))
+        _add_divider(l_clk)
+
+        self.seg_clk_scale = SegmentedPillControl([
+            (0.85, "85%"),
+            (1.00, "100%"),
+            (1.15, "115%"),
+            (1.30, "130%"),
+            (1.50, "150%"),
+        ])
+        self.seg_clk_scale.valueChanged.connect(
+            lambda v: not self._syncing and self.ctrl.clock_widget._set_scale(float(v))
+        )
+        l_clk.addLayout(_make_setting_row("时钟显示比例", "适配 1080p / 2K / 4K 不同显示器观感", self.seg_clk_scale))
+        _add_divider(l_clk)
+
+        self.sw_clk_24h = AuroraToggleSwitch()
+        self.sw_clk_24h.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_24h(v))
+        l_clk.addLayout(_make_setting_row("使用 24 小时制", "关闭后以 12 小时制 + AM/PM 展示", self.sw_clk_24h))
+        _add_divider(l_clk)
+
+        self.sw_clk_sec = AuroraToggleSwitch()
+        self.sw_clk_sec.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_seconds(v))
+        l_clk.addLayout(_make_setting_row("显示秒数 (:SS)", "精确对齐每秒边界刷新", self.sw_clk_sec))
+        _add_divider(l_clk)
+
+        self.sw_clk_lock = AuroraToggleSwitch()
+        self.sw_clk_lock.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_locked(v))
+        l_clk.addLayout(_make_setting_row("锁定时钟位置", "防止鼠标拖动时钟", self.sw_clk_lock))
+        _add_divider(l_clk)
+
+        self.sw_clk_ct = AuroraToggleSwitch()
+        self.sw_clk_ct.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_click_through(v))
+        l_clk.addLayout(_make_setting_row("鼠标点击穿透 (Click-Through)", "开启后鼠标完全穿透时钟直达下层壁纸", self.sw_clk_ct))
+
+        clk_btn_row = QHBoxLayout()
+        clk_btn_row.addStretch(1)
+        b_clk_rst = QPushButton("重置时钟回主屏右上角")
+        b_clk_rst.clicked.connect(self.ctrl.clock_widget._reset_top_right)
+        clk_btn_row.addWidget(b_clk_rst)
+        l_clk.addLayout(clk_btn_row)
+        lay.addWidget(c_clk)
+
+        lay.addStretch(1)
+        return _wrap_scroll(page)
+
+    def _on_pick_weather_city(self):
+        if not self.ctrl.show_weather_widget:
+            self.ctrl.set_show_weather_widget(True)
+        if self.ctrl.weather_widget is not None:
+            self.ctrl.weather_widget.open_city_picker()
+            self._refresh_widgets_page()
+
+    def _refresh_widgets_page(self):
+        self.sw_media_capsule.setChecked(self.ctrl.show_media_capsule)
+        self.sw_weather_widget.setChecked(self.ctrl.show_weather_widget)
+        self.sw_memo.setChecked(self.ctrl.show_memo)
+        self.sw_mouse_battery_tray.setChecked(self.ctrl.show_mouse_battery_tray)
+        city = self.ctrl.weather_cfg.get("city", "北京")
+        self.lbl_weather_city.setText(f"当前：{city}")
+
+        cc = self.ctrl.clock_cfg
+        self.sw_clk_en.setChecked(bool(cc.get("enabled", True)))
+        for i in range(self.combo_clk_style.count()):
+            if self.combo_clk_style.itemData(i) == cc.get("style", "nordic_modern"):
+                self.combo_clk_style.setCurrentIndex(i)
+                break
+        self.seg_clk_scale.set_value(float(cc.get("scale", 1.0)), float_tol=0.04)
+        self.sw_clk_24h.setChecked(bool(cc.get("use_24h", True)))
+        self.sw_clk_sec.setChecked(bool(cc.get("show_seconds", False)))
+        self.sw_clk_lock.setChecked(bool(cc.get("locked", False)))
+        self.sw_clk_ct.setChecked(bool(cc.get("click_through", False)))
 
     # =========================================================================
     # Page 2: Capsules & Groups
@@ -830,7 +1262,7 @@ class AuroraSettingsWindow(QWidget):
 
         t = QLabel("胶囊分组管理")
         t.setProperty("class", "pageTitle")
-        s = QLabel("自由增删胶囊分区、切换「折叠卡片 / 横向胶囊栏」形态，或上下调整排列顺序")
+        s = QLabel("自由增删胶囊分区、切换「折叠卡片 / 横向胶囊栏 / 实时文件夹映射」形态，或上下调整排列顺序")
         s.setProperty("class", "pageSub")
         lay.addWidget(t)
         lay.addWidget(s)
@@ -838,7 +1270,6 @@ class AuroraSettingsWindow(QWidget):
         split = QHBoxLayout()
         split.setSpacing(16)
 
-        # Left list + toolbar
         left_col = QVBoxLayout()
         left_col.setSpacing(10)
         self.group_list = QListWidget()
@@ -848,7 +1279,7 @@ class AuroraSettingsWindow(QWidget):
 
         bar_btns = QHBoxLayout()
         bar_btns.setSpacing(6)
-        self.btn_grp_add = QPushButton("➕ 新建分组")
+        self.btn_grp_add = QPushButton("➕ 新建")
         self.btn_grp_add.setObjectName("primaryBtn")
         self.btn_grp_add.clicked.connect(self._on_create_group)
         self.btn_grp_up = QPushButton("⬆️ 上移")
@@ -864,7 +1295,6 @@ class AuroraSettingsWindow(QWidget):
         bar_btns.addWidget(self.btn_grp_del)
         left_col.addLayout(bar_btns)
 
-        # Right inspector card
         self.grp_detail_card, d_lay = _make_card("✏️ 当前选中分组属性")
         lbl_title = QLabel("分组标题：")
         self.edit_grp_title = QLineEdit()
@@ -874,14 +1304,13 @@ class AuroraSettingsWindow(QWidget):
         self.combo_grp_kind = QComboBox()
         self.combo_grp_kind.addItem("🧊 可折叠极光卡片（5 列网格，支持自动卷起）", "card")
         self.combo_grp_kind.addItem("💊 横向单行悬浮胶囊栏（紧凑单行徽标栏）", "bar")
-        self.combo_grp_kind.addItem("📂 文件夹实时映射胶囊（Folder Portal · 实时同步本地目录）", "portal")
+        self.combo_grp_kind.addItem("📂 文件夹实时映射胶囊（Folder Portal · 实时同步目录）", "portal")
 
         self.lbl_grp_badge = QLabel("左侧徽标文字（1~3 字符，仅横向胶囊栏显示）：")
         self.edit_grp_badge = QLineEdit()
         self.edit_grp_badge.setMaxLength(4)
         self.edit_grp_badge.setPlaceholderText("如 AI / DEV")
 
-        # Portal-specific inspector controls
         self.portal_props_wrap = QWidget()
         pp_lay = QVBoxLayout(self.portal_props_wrap)
         pp_lay.setContentsMargins(0, 2, 0, 2)
@@ -931,7 +1360,8 @@ class AuroraSettingsWindow(QWidget):
         d_lay.addWidget(self.portal_props_wrap)
         d_lay.addWidget(self.row_grp_pin_wrap)
         d_lay.addWidget(self.btn_save_grp)
-        d_lay.addSpacing(8)
+        d_lay.addSpacing(6)
+        _add_divider(d_lay)
 
         act_hdr = QLabel("📦 分组内容快捷管理")
         act_hdr.setProperty("class", "cardHeader")
@@ -974,7 +1404,7 @@ class AuroraSettingsWindow(QWidget):
             pk = p.get("kind", "card")
             kind_tag = "胶囊栏" if pk == "bar" else ("📂映射" if pk == "portal" else "折叠卡")
             cnt = len(self.ctrl.get_partition_items(p["key"]))
-            item = QListWidgetItem(f"[{kind_tag}]  {p['title']}   ({cnt} 项)")
+            item = QListWidgetItem(f"[{kind_tag}]  {p['title']}   ·   {cnt} 项")
             item.setData(Qt.UserRole, p["key"])
             self.group_list.addItem(item)
             if p["key"] == prev_key:
@@ -1117,15 +1547,18 @@ class AuroraSettingsWindow(QWidget):
 
     def _jump_to_group_icons(self):
         key = self._selected_group_key
-        self._nav_buttons[2].setChecked(True)
-        self.stack.setCurrentIndex(2)
+        icons_idx = self.PAGE_INDEX["icons"]
+        self._nav_buttons[icons_idx].setChecked(True)
+        self.stack.setCurrentIndex(icons_idx)
+        if self._icons_dirty:
+            self._refresh_icons_page()
         for i in range(self.combo_icon_group_filter.count()):
             if self.combo_icon_group_filter.itemData(i) == key:
                 self.combo_icon_group_filter.setCurrentIndex(i)
                 break
 
     # =========================================================================
-    # Page 3: Custom Icons & Items
+    # Page 3: Custom Icons & Items (lazy populated for minimal RAM)
     # =========================================================================
     def _build_icons_page(self) -> QWidget:
         page = QWidget()
@@ -1140,7 +1573,6 @@ class AuroraSettingsWindow(QWidget):
         lay.addWidget(t)
         lay.addWidget(s)
 
-        # Filter bar
         f_row = QHBoxLayout()
         f_row.setSpacing(10)
         self.combo_icon_group_filter = QComboBox()
@@ -1167,7 +1599,6 @@ class AuroraSettingsWindow(QWidget):
         self.item_list.currentRowChanged.connect(self._on_item_selected)
         split.addWidget(self.item_list, 5)
 
-        # Right item editor
         detail_card, i_lay = _make_card("🖼️ 图标与条目编辑")
         prev_row = QHBoxLayout()
         prev_row.setSpacing(16)
@@ -1200,7 +1631,8 @@ class AuroraSettingsWindow(QWidget):
         icon_btn_row.addStretch(1)
         i_lay.addLayout(icon_btn_row)
 
-        i_lay.addSpacing(6)
+        i_lay.addSpacing(4)
+        _add_divider(i_lay)
         i_lay.addWidget(QLabel("显示名称："))
         ren_row = QHBoxLayout()
         ren_row.setSpacing(8)
@@ -1240,6 +1672,7 @@ class AuroraSettingsWindow(QWidget):
         return page
 
     def _refresh_icons_page(self):
+        self._icons_dirty = False
         cur_filter = self.combo_icon_group_filter.currentData()
         self.combo_icon_group_filter.blockSignals(True)
         self.combo_icon_group_filter.clear()
@@ -1301,6 +1734,8 @@ class AuroraSettingsWindow(QWidget):
 
     def _focus_specific_item(self, target_path: Path):
         self._selected_item_path = target_path
+        if self._icons_dirty:
+            self._refresh_icons_page()
         self.combo_icon_group_filter.setCurrentIndex(0)
         self.edit_icon_search.clear()
         self._populate_items_list()
@@ -1427,16 +1862,26 @@ class AuroraSettingsWindow(QWidget):
         )
         l_hk.addLayout(_make_setting_row(
             "连按两下 Ctrl 唤出极光全局搜索",
-            "类似 Raycast / Listary 的零心智负担手势，单独快速敲击两次 Ctrl 键立即呼出（不影响组合键）",
+            "类似 Raycast / Listary 的零心智负担手势，单独快速敲击两次 Ctrl 键立即呼出",
             self.sw_double_ctrl,
         ))
+        _add_divider(l_hk)
 
         self.rec_spotlight, self.lbl_st_spot, row_spot = self._build_hotkey_row(
-            "极光全局搜索 (Spotlight) 组合键",
-            "在任意全屏或桌面窗口下秒开搜索面板",
+            "🔍 极光应用搜索 (Spotlight) 组合键",
+            "快速搜索桌面胶囊、开始菜单应用与计算器",
             on_change=lambda spec: self._apply_hotkey_change(spotlight=spec),
         )
         l_hk.addLayout(row_spot)
+        _add_divider(l_hk)
+
+        self.rec_file_search, self.lbl_st_file_search, row_file_search = self._build_hotkey_row(
+            "📂 全盘文件秒搜组合键",
+            "内置原生 NTFS MFT 引擎按需毫秒级检索全盘文件与文件夹（闲置自动回收内存）",
+            on_change=lambda spec: self._apply_hotkey_change(file_search=spec),
+        )
+        l_hk.addLayout(row_file_search)
+        _add_divider(l_hk)
 
         self.rec_toggle, self.lbl_st_toggle, row_toggle = self._build_hotkey_row(
             "一键隐藏 / 显示全部极光胶囊卡片",
@@ -1444,6 +1889,7 @@ class AuroraSettingsWindow(QWidget):
             on_change=lambda spec: self._apply_hotkey_change(toggle_cards=spec),
         )
         l_hk.addLayout(row_toggle)
+        _add_divider(l_hk)
 
         self.rec_desk_icons, self.lbl_st_desk_icons, row_desk_icons = self._build_hotkey_row(
             "✨ 一键接管纯净桌面（隐藏 / 恢复系统原生桌面图标）",
@@ -1451,6 +1897,7 @@ class AuroraSettingsWindow(QWidget):
             on_change=lambda spec: self._apply_hotkey_change(toggle_desktop_icons=spec),
         )
         l_hk.addLayout(row_desk_icons)
+        _add_divider(l_hk)
 
         self.rec_memo, self.lbl_st_memo, row_memo = self._build_hotkey_row(
             "📝 打开 / 隐藏极光速记便签卡",
@@ -1458,6 +1905,7 @@ class AuroraSettingsWindow(QWidget):
             on_change=lambda spec: self._apply_hotkey_change(toggle_memo=spec),
         )
         l_hk.addLayout(row_memo)
+        _add_divider(l_hk)
 
         self.rec_settings, self.lbl_st_settings, row_settings = self._build_hotkey_row(
             "⚙️ 打开极光桌面主控台",
@@ -1468,7 +1916,7 @@ class AuroraSettingsWindow(QWidget):
 
         rst_row = QHBoxLayout()
         rst_row.addStretch(1)
-        b_rst_hk = QPushButton("↺ 恢复全部默认热键 (双击 Ctrl / Alt+S / Alt+~ / Alt+. / Alt+M / Alt+,)")
+        b_rst_hk = QPushButton("↺ 恢复全部默认热键")
         b_rst_hk.clicked.connect(self._on_reset_hotkeys)
         rst_row.addWidget(b_rst_hk)
         l_hk.addLayout(rst_row)
@@ -1483,7 +1931,7 @@ class AuroraSettingsWindow(QWidget):
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(8)
         status_lbl = QLabel("")
-        status_lbl.setStyleSheet("font-size: 11px;")
+        status_lbl.setProperty("class", "hkBadge")
         rec = HotkeyRecorderButton()
         rec.hotkeyChanged.connect(on_change)
         btn_clr = QPushButton("清除")
@@ -1507,6 +1955,7 @@ class AuroraSettingsWindow(QWidget):
         st = self.ctrl.hotkey_status
         self.sw_double_ctrl.setChecked(bool(hk.get("double_ctrl_spotlight", True)))
         self.rec_spotlight.set_spec(hk.get("spotlight", ""))
+        self.rec_file_search.set_spec(hk.get("file_search", ""))
         self.rec_toggle.set_spec(hk.get("toggle_cards", ""))
         self.rec_desk_icons.set_spec(hk.get("toggle_desktop_icons", ""))
         self.rec_memo.set_spec(hk.get("toggle_memo", ""))
@@ -1514,6 +1963,7 @@ class AuroraSettingsWindow(QWidget):
 
         for key, spec_val, lbl in [
             ("spotlight", hk.get("spotlight", ""), self.lbl_st_spot),
+            ("file_search", hk.get("file_search", ""), self.lbl_st_file_search),
             ("toggle_cards", hk.get("toggle_cards", ""), self.lbl_st_toggle),
             ("toggle_desktop_icons", hk.get("toggle_desktop_icons", ""), self.lbl_st_desk_icons),
             ("toggle_memo", hk.get("toggle_memo", ""), self.lbl_st_memo),
@@ -1521,16 +1971,25 @@ class AuroraSettingsWindow(QWidget):
         ]:
             if not spec_val:
                 lbl.setText("已停用")
-                lbl.setStyleSheet("color: #64748b; font-size: 11px;")
+                lbl.setStyleSheet(
+                    "background-color: rgba(100, 116, 139, 32); color: #94a3b8; "
+                    "border-radius: 6px; padding: 2px 8px; font-size: 11px;"
+                )
             elif st.get(key, True):
                 lbl.setText("✓ 已生效")
-                lbl.setStyleSheet("color: #34d399; font-size: 11px; font-weight: 600;")
+                lbl.setStyleSheet(
+                    "background-color: rgba(52, 211, 153, 30); color: #34d399; "
+                    "border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+                )
             else:
-                lbl.setText("⚠️ 热键冲突（已被占用）")
-                lbl.setStyleSheet("color: #fbbf24; font-size: 11px; font-weight: 600;")
+                lbl.setText("⚠️ 热键冲突")
+                lbl.setStyleSheet(
+                    "background-color: rgba(251, 191, 36, 30); color: #fbbf24; "
+                    "border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+                )
 
     # =========================================================================
-    # Page 5: Appearance, Clock & Taskbar
+    # Page 5: Appearance & Taskbar
     # =========================================================================
     def _build_appearance_page(self) -> QWidget:
         page = QWidget()
@@ -1538,93 +1997,65 @@ class AuroraSettingsWindow(QWidget):
         lay.setContentsMargins(28, 24, 28, 24)
         lay.setSpacing(16)
 
-        t = QLabel("外观 · 艺术时钟 · 透明任务栏")
+        t = QLabel("外观与任务栏")
         t.setProperty("class", "pageTitle")
-        s = QLabel("调校极光毛玻璃色温、8 款高定桌面时钟排版与原生 XAML 任务栏透明引擎")
+        s = QLabel("所见即所得的极光主题色温卡片、毛玻璃通透度调节与原生 XAML 任务栏透明引擎")
         s.setProperty("class", "pageSub")
         lay.addWidget(t)
         lay.addWidget(s)
 
-        # Card 1: Theme & Opacity
-        c_vis, l_vis = _make_card("🌌 极光流光色温与毛玻璃通透度")
-        self.combo_theme = QComboBox()
-        for t_key, (_, _, _, t_label) in AURORA_THEMES.items():
-            self.combo_theme.addItem(t_label, t_key)
-        self.combo_theme.currentIndexChanged.connect(
-            lambda: not self._syncing and self.ctrl.set_aurora_theme(str(self.combo_theme.currentData()))
-        )
-        l_vis.addLayout(_make_setting_row("极光主题色温", "同步作用于卡片追光描边、全局搜索高亮与艺术时钟点缀色", self.combo_theme))
+        # Card 1: Theme swatch grid
+        c_theme, l_theme = _make_card("🌌 极光流光色温（点击卡片即时预览）")
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        self._theme_group = QButtonGroup(self)
+        self._theme_group.setExclusive(True)
+        self._theme_cards: dict[str, ThemeSwatchCard] = {}
+        for idx, (t_key, (c1, c_mid, c2, t_label)) in enumerate(AURORA_THEMES.items()):
+            card = ThemeSwatchCard(t_key, c1, c_mid, c2, t_label)
+            self._theme_group.addButton(card)
+            self._theme_cards[t_key] = card
+            card.clicked.connect(lambda _=False, k=t_key: not self._syncing and self.ctrl.set_aurora_theme(k))
+            grid.addWidget(card, idx // 2, idx % 2)
+        l_theme.addLayout(grid)
+        lay.addWidget(c_theme)
 
-        self.combo_opacity = QComboBox()
-        for o_key, (_, o_label) in GLASS_OPACITY_LEVELS.items():
-            self.combo_opacity.addItem(o_label, o_key)
-        self.combo_opacity.currentIndexChanged.connect(
-            lambda: not self._syncing and self.ctrl.set_glass_opacity(str(self.combo_opacity.currentData()))
+        # Card 2: Glass Opacity segmented pill
+        c_vis, l_vis = _make_card("🪟 毛玻璃底色通透度")
+        self.seg_opacity = SegmentedPillControl([
+            (o_key, o_label) for o_key, (_, o_label) in GLASS_OPACITY_LEVELS.items()
+        ])
+        self.seg_opacity.valueChanged.connect(
+            lambda v: not self._syncing and self.ctrl.set_glass_opacity(str(v))
         )
-        l_vis.addLayout(_make_setting_row("毛玻璃底色通透度", "针对亮色或暗色壁纸调节卡片玻璃底色浓度", self.combo_opacity))
+        l_vis.addLayout(_make_setting_row(
+            "卡片玻璃浓度",
+            "针对亮色或暗色壁纸调节桌面胶囊与卡片底色通透度",
+            self.seg_opacity,
+        ))
         lay.addWidget(c_vis)
 
-        # Card 2: Clock
-        c_clk, l_clk = _make_card("🕒 右上角高定艺术桌面时钟")
-        self.sw_clk_en = AuroraToggleSwitch()
-        self.sw_clk_en.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_enabled(v))
-        l_clk.addLayout(_make_setting_row("启用桌面艺术时钟", "替代 Rainmeter，无秒针模式下每分钟仅重绘一次，零后台负担", self.sw_clk_en))
-
-        self.combo_clk_style = QComboBox()
-        for s_key, s_lbl in CLOCK_STYLES.items():
-            self.combo_clk_style.addItem(s_lbl, s_key)
-        self.combo_clk_style.currentIndexChanged.connect(
-            lambda: not self._syncing and self.ctrl.clock_widget._set_style(str(self.combo_clk_style.currentData()))
-        )
-        l_clk.addLayout(_make_setting_row("时钟字体排版风格", "8 款手工调校中西文字体排版，切换时平滑交叉淡入", self.combo_clk_style))
-
-        self.combo_clk_scale = QComboBox()
-        for sc_val, sc_lbl in [
-            (0.85, "精致小巧 (85%)"),
-            (1.00, "黄金标准 (100%)"),
-            (1.15, "舒展大气 (115%)"),
-            (1.30, "巨幕醒目 (130%)"),
-            (1.50, "殿堂巨幅 (150%)"),
-        ]:
-            self.combo_clk_scale.addItem(sc_lbl, sc_val)
-        self.combo_clk_scale.currentIndexChanged.connect(
-            lambda: not self._syncing and self.ctrl.clock_widget._set_scale(float(self.combo_clk_scale.currentData()))
-        )
-        l_clk.addLayout(_make_setting_row("时钟显示比例", "适配 1080p / 2K / 4K 不同显示器观感", self.combo_clk_scale))
-
-        self.sw_clk_24h = AuroraToggleSwitch()
-        self.sw_clk_24h.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_24h(v))
-        l_clk.addLayout(_make_setting_row("使用 24 小时制", "关闭后以 12 小时制 + AM/PM 展示", self.sw_clk_24h))
-
-        self.sw_clk_sec = AuroraToggleSwitch()
-        self.sw_clk_sec.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_seconds(v))
-        l_clk.addLayout(_make_setting_row("显示秒数 (:SS)", "精确对齐每秒边界刷新", self.sw_clk_sec))
-
-        self.sw_clk_lock = AuroraToggleSwitch()
-        self.sw_clk_lock.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_locked(v))
-        l_clk.addLayout(_make_setting_row("锁定时钟位置", "防止鼠标拖动时钟", self.sw_clk_lock))
-
-        self.sw_clk_ct = AuroraToggleSwitch()
-        self.sw_clk_ct.toggled.connect(lambda v: not self._syncing and self.ctrl.clock_widget._set_click_through(v))
-        l_clk.addLayout(_make_setting_row("鼠标点击穿透 (Click-Through)", "开启后鼠标完全穿透时钟直达下层壁纸，可在设置中心随时关闭", self.sw_clk_ct))
-
-        clk_btn_row = QHBoxLayout()
-        clk_btn_row.addStretch(1)
-        b_clk_rst = QPushButton("重置时钟回主屏右上角")
-        b_clk_rst.clicked.connect(self.ctrl.clock_widget._reset_top_right)
-        clk_btn_row.addWidget(b_clk_rst)
-        l_clk.addLayout(clk_btn_row)
-        lay.addWidget(c_clk)
-
         # Card 3: Taskbar
-        c_tb, l_tb = _make_card("🪟 自研原生全透明任务栏引擎 (AuroraTaskbarTAP)")
-        self.combo_tb_mode = QComboBox()
-        for m_key, (m_lbl, _) in TASKBAR_MODES.items():
-            self.combo_tb_mode.addItem(m_lbl, m_key)
-        self.combo_tb_mode.currentIndexChanged.connect(
-            lambda: not self._syncing and self.ctrl.taskbar_engine._set_mode(str(self.combo_tb_mode.currentData()))
+        c_tb, l_tb = _make_card("💠 自研原生全透明任务栏引擎 (AuroraTaskbarTAP)")
+        tb_short_labels = {
+            "clear": "💎 全透明",
+            "acrylic_clear": "✨ 微雾玻璃",
+            "aurora_glass": "🌌 深邃暗夜",
+            "normal": "⬛ 系统默认",
+        }
+        self.seg_tb_mode = SegmentedPillControl([
+            (m_key, tb_short_labels.get(m_key, m_lbl))
+            for m_key, (m_lbl, _) in TASKBAR_MODES.items()
+        ])
+        self.seg_tb_mode.valueChanged.connect(
+            lambda v: not self._syncing and self.ctrl.taskbar_engine._set_mode(str(v))
         )
-        l_tb.addLayout(_make_setting_row("任务栏视觉模式", "无需 TranslucentTB，原生注入 Explorer XAML 渲染树消除黑底", self.combo_tb_mode))
+        l_tb.addLayout(_make_setting_row(
+            "任务栏视觉模式",
+            "无需 TranslucentTB，原生注入 Explorer XAML 渲染树消除黑底",
+            self.seg_tb_mode,
+        ))
+        _add_divider(l_tb)
 
         self.sw_tb_max_acrylic = AuroraToggleSwitch()
         self.sw_tb_max_acrylic.toggled.connect(
@@ -1632,49 +2063,33 @@ class AuroraSettingsWindow(QWidget):
         )
         l_tb.addLayout(_make_setting_row(
             "窗口最大化时自动切换深色毛玻璃",
-            "桌面无遮挡时保持全透明看壁纸；当任意窗口全屏最大化时自动切换深色毛玻璃，防止白底网页刺眼看不清图标",
+            "桌面空闲时保持全透明看壁纸；当窗口全屏最大化时自动切换深色毛玻璃，防止白底网页刺眼",
             self.sw_tb_max_acrylic,
         ))
+        _add_divider(l_tb)
 
         self.sw_tb_line = AuroraToggleSwitch()
         self.sw_tb_line.toggled.connect(lambda v: not self._syncing and self.ctrl.taskbar_engine._set_show_line(v))
-        l_tb.addLayout(_make_setting_row("保留任务栏顶部 1px 分割细线", "关闭时壁纸从屏幕顶部无缝贯穿到底部", self.sw_tb_line))
+        l_tb.addLayout(_make_setting_row(
+            "保留任务栏顶部 1px 分割细线",
+            "关闭时壁纸从屏幕顶部无缝贯穿到底部",
+            self.sw_tb_line,
+        ))
         lay.addWidget(c_tb)
 
         lay.addStretch(1)
         return _wrap_scroll(page)
 
     def _refresh_appearance_page(self):
-        for i in range(self.combo_theme.count()):
-            if self.combo_theme.itemData(i) == self.ctrl.theme_key:
-                self.combo_theme.setCurrentIndex(i)
-                break
-        for i in range(self.combo_opacity.count()):
-            if self.combo_opacity.itemData(i) == self.ctrl.opacity_key:
-                self.combo_opacity.setCurrentIndex(i)
-                break
+        for t_key, card in self._theme_cards.items():
+            card.blockSignals(True)
+            card.setChecked(t_key == self.ctrl.theme_key)
+            card.blockSignals(False)
 
-        cc = self.ctrl.clock_cfg
-        self.sw_clk_en.setChecked(bool(cc.get("enabled", True)))
-        for i in range(self.combo_clk_style.count()):
-            if self.combo_clk_style.itemData(i) == cc.get("style", "nordic_modern"):
-                self.combo_clk_style.setCurrentIndex(i)
-                break
-        cur_sc = float(cc.get("scale", 1.0))
-        for i in range(self.combo_clk_scale.count()):
-            if abs(float(self.combo_clk_scale.itemData(i)) - cur_sc) < 0.04:
-                self.combo_clk_scale.setCurrentIndex(i)
-                break
-        self.sw_clk_24h.setChecked(bool(cc.get("use_24h", True)))
-        self.sw_clk_sec.setChecked(bool(cc.get("show_seconds", False)))
-        self.sw_clk_lock.setChecked(bool(cc.get("locked", False)))
-        self.sw_clk_ct.setChecked(bool(cc.get("click_through", False)))
+        self.seg_opacity.set_value(self.ctrl.opacity_key)
 
         tc = self.ctrl.taskbar_cfg
-        for i in range(self.combo_tb_mode.count()):
-            if self.combo_tb_mode.itemData(i) == tc.get("mode", "clear"):
-                self.combo_tb_mode.setCurrentIndex(i)
-                break
+        self.seg_tb_mode.set_value(tc.get("mode", "clear"))
         self.sw_tb_max_acrylic.setChecked(bool(tc.get("max_win_acrylic", False)))
         self.sw_tb_line.setChecked(bool(tc.get("show_line", False)))
 
@@ -1687,7 +2102,7 @@ class AuroraSettingsWindow(QWidget):
 
     def _sync_vis_btn(self):
         if hasattr(self, "btn_qa_vis"):
-            self.btn_qa_vis.setText("🙈 隐藏卡片" if self.ctrl.visible_state else "✨ 显示卡片")
+            self.btn_qa_vis.setText("🙈 隐藏桌面卡片" if self.ctrl.visible_state else "✨ 显示桌面卡片")
 
     def _refresh_layout_presets(self):
         if not hasattr(self, "combo_layout_preset"):
@@ -1746,6 +2161,8 @@ class AuroraSettingsWindow(QWidget):
             self.ctrl.delete_layout_preset(data[1])
 
     def refresh_all(self):
+        if self._closed:
+            return
         self._syncing = True
         try:
             self._sync_vis_btn()
@@ -1754,11 +2171,14 @@ class AuroraSettingsWindow(QWidget):
             self.sw_dbl_hide.setChecked(self.ctrl.double_click_hide)
             self.sw_lock_pos.setChecked(self.ctrl.lock_positions)
             self.sw_smart_guides.setChecked(self.ctrl.smart_guides_enabled)
-            self.sw_memo.setChecked(self.ctrl.show_memo)
-            self.sw_media_capsule.setChecked(self.ctrl.show_media_capsule)
             self._refresh_layout_presets()
+            self._refresh_memory_labels()
+            self._refresh_widgets_page()
             self._refresh_groups_page()
-            self._refresh_icons_page()
+            if self.stack.currentIndex() == self.PAGE_INDEX["icons"]:
+                self._refresh_icons_page()
+            else:
+                self._icons_dirty = True
             self._refresh_hotkeys_page()
             self._refresh_appearance_page()
         finally:

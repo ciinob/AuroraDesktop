@@ -1,5 +1,6 @@
 import ctypes
 from ctypes import wintypes
+import gc
 import threading
 import time
 from PySide6.QtCore import QObject, Signal, QTimer
@@ -8,6 +9,7 @@ user32 = ctypes.windll.user32
 dwmapi = ctypes.windll.dwmapi
 kernel32 = ctypes.windll.kernel32
 oleacc = ctypes.windll.oleacc
+psapi = ctypes.windll.psapi
 
 # 64-bit safe types
 LRESULT = ctypes.c_ssize_t
@@ -860,3 +862,62 @@ class DoubleCtrlWatcher(QObject):
                     self._other_key_pressed = False
 
         return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
+
+
+class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+    ]
+
+
+kernel32.GetCurrentProcess.argtypes = []
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+psapi.GetProcessMemoryInfo.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX),
+    wintypes.DWORD,
+]
+psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+psapi.EmptyWorkingSet.restype = wintypes.BOOL
+
+
+def get_process_memory_mb() -> tuple[float, float]:
+    """Return (working_set_mb, private_mb) for the current process."""
+    try:
+        pmc = PROCESS_MEMORY_COUNTERS_EX()
+        pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX)
+        hproc = kernel32.GetCurrentProcess()
+        if psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+            ws = pmc.WorkingSetSize / (1024.0 * 1024.0)
+            priv = pmc.PrivateUsage / (1024.0 * 1024.0)
+            return ws, priv
+    except Exception:
+        pass
+    return 0.0, 0.0
+
+
+def trim_process_working_set(run_gc: bool = True) -> tuple[float, float]:
+    """Collect Python garbage and ask Windows to trim unused pages from the working set."""
+    if run_gc:
+        gc.collect()
+    try:
+        hproc = kernel32.GetCurrentProcess()
+        max_sz = ctypes.c_size_t(-1).value
+        if not kernel32.SetProcessWorkingSetSize(hproc, max_sz, max_sz):
+            psapi.EmptyWorkingSet(hproc)
+    except Exception:
+        pass
+    return get_process_memory_mb()

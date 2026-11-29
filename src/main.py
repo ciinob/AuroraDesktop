@@ -1,4 +1,5 @@
 import ctypes
+import gc
 import json
 import os
 import re
@@ -10,12 +11,14 @@ import winreg
 from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Qt, Signal
-from PySide6.QtGui import QFontDatabase, QGuiApplication, QIcon
+from PySide6.QtGui import QActionGroup, QFontDatabase, QGuiApplication, QIcon
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon, QWidget
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from battery_widget import MouseBatteryTaskbarWidget
 from clock_widget import AuroraClockWidget
+from everything_search import AuroraFileSearchOverlay
 from icon_extractor import ShortcutIconLoader, item_rel_key, query_recycle_bin_state
 from media_capsule import AuroraMediaCapsule
 from memo_card import AuroraMemoCard
@@ -24,8 +27,9 @@ from paths import APP_VERSION, CONFIG_PATH, DATA_ROOT, FONTS_DIR, GROUPS_DIR, IC
 from settings_dialog import AuroraSettingsWindow
 from smart_guides import SmartGuideManager
 from spotlight import AuroraSpotlightOverlay
-from taskbar_engine import TaskbarTransparencyEngine, import_existing_ttb_config
+from taskbar_engine import TASKBAR_MODES, TaskbarTransparencyEngine, import_existing_ttb_config
 from updater import UpdateChecker
+from weather_widget import AuroraWeatherWidget
 from widgets import (
     AICapsuleBar,
     AURORA_THEMES,
@@ -60,9 +64,11 @@ from win32_utils import (
     batch_defer_window_rects,
     format_hotkey_label,
     get_current_desktop_name,
+    get_process_memory_mb,
     parse_hotkey_spec,
     send_to_bottom,
     set_system_desktop_icons_visible,
+    trim_process_working_set,
     user32,
 )
 
@@ -71,6 +77,7 @@ HOTKEY_ID_SPOTLIGHT = 0xA002
 HOTKEY_ID_SETTINGS = 0xA003
 HOTKEY_ID_DESKTOP_ICONS = 0xA004
 HOTKEY_ID_MEMO = 0xA005
+HOTKEY_ID_FILE_SEARCH = 0xA006
 AUTORUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_APPROVED_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 AUTORUN_KEY_NAME = "AuroraDesktop"
@@ -79,6 +86,7 @@ WM_TASKBAR_CREATED = user32.RegisterWindowMessageW("TaskbarCreated")
 DEFAULT_HOTKEYS = {
     "double_ctrl_spotlight": True,
     "spotlight": "Alt+S",
+    "file_search": "Alt+F",
     "toggle_cards": "Alt+~",
     "toggle_desktop_icons": "Alt+.",
     "toggle_memo": "Alt+M",
@@ -106,6 +114,7 @@ class HotkeyReceiver(QWidget):
         on_force_show,
         on_explorer_restarted,
         on_display_changed=None,
+        on_file_search=None,
     ):
         super().__init__()
         self._on_toggle_vis = on_toggle_vis
@@ -116,6 +125,7 @@ class HotkeyReceiver(QWidget):
         self._on_force_show = on_force_show
         self._on_explorer_restarted = on_explorer_restarted
         self._on_display_changed = on_display_changed
+        self._on_file_search = on_file_search
         self._registered_ids: set[int] = set()
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)
         self.resize(1, 1)
@@ -127,6 +137,7 @@ class HotkeyReceiver(QWidget):
         settings_spec: str,
         desktop_icons_spec: str = "",
         memo_spec: str = "",
+        file_search_spec: str = "",
     ) -> dict[str, bool]:
         hwnd = int(self.winId())
         for hk_id in list(self._registered_ids):
@@ -137,6 +148,7 @@ class HotkeyReceiver(QWidget):
         for slot, hk_id, spec in [
             ("toggle_cards", HOTKEY_ID_TOGGLE, toggle_spec),
             ("spotlight", HOTKEY_ID_SPOTLIGHT, spotlight_spec),
+            ("file_search", HOTKEY_ID_FILE_SEARCH, file_search_spec),
             ("settings", HOTKEY_ID_SETTINGS, settings_spec),
             ("toggle_desktop_icons", HOTKEY_ID_DESKTOP_ICONS, desktop_icons_spec),
             ("toggle_memo", HOTKEY_ID_MEMO, memo_spec),
@@ -164,6 +176,10 @@ class HotkeyReceiver(QWidget):
                     return True, 0
                 if msg.wParam == HOTKEY_ID_SPOTLIGHT:
                     self._on_spotlight()
+                    return True, 0
+                if msg.wParam == HOTKEY_ID_FILE_SEARCH:
+                    if self._on_file_search:
+                        self._on_file_search()
                     return True, 0
                 if msg.wParam == HOTKEY_ID_SETTINGS:
                     self._on_open_settings()
@@ -229,6 +245,14 @@ class AuroraController(QObject):
         self.show_memo = bool(self.config.get("show_memo", False))
         self.memo_pinned = bool(self.config.get("memo_pinned", True))
         self.show_media_capsule = bool(self.config.get("show_media_capsule", True))
+        self.show_weather_widget = bool(self.config.get("show_weather_widget", True))
+        self.weather_cfg: dict = {
+            "city": "北京",
+            "lat": 39.9075,
+            "lon": 116.39723,
+            **dict(self.config.get("weather", {})),
+        }
+        self.show_mouse_battery_tray = bool(self.config.get("show_mouse_battery_tray", True))
         self.item_orders: dict[str, list[str]] = dict(self.config.get("item_orders", {}))
         self.custom_icons: dict[str, str] = {
             k.lower(): v for k, v in dict(self.config.get("custom_icons", {})).items()
@@ -236,11 +260,16 @@ class AuroraController(QObject):
         self.dragged_keys: set[str] = set(self.config.get("dragged_keys", []))
         self.layout_presets: dict[str, dict] = dict(self.config.get("layout_presets", {}))
         self.hotkeys_cfg: dict = {**DEFAULT_HOTKEYS, **dict(self.config.get("hotkeys", {}))}
-        self.hotkey_status: dict[str, bool] = {"spotlight": True, "toggle_cards": True, "settings": True}
+        self.hotkey_status: dict[str, bool] = {
+            "spotlight": True, "file_search": True, "toggle_cards": True, "settings": True
+        }
         self.windows: list[AuroraBaseWindow] = []
         self.memo_card: AuroraMemoCard | None = None
         self.media_capsule: AuroraMediaCapsule | None = None
+        self.weather_widget: AuroraWeatherWidget | None = None
+        self.mouse_battery_tray: MouseBatteryTaskbarWidget | None = None
         self.spotlight: AuroraSpotlightOverlay | None = None
+        self.file_search: AuroraFileSearchOverlay | None = None
         self.settings_win: AuroraSettingsWindow | None = None
 
         GROUPS_DIR.mkdir(parents=True, exist_ok=True)
@@ -288,7 +317,7 @@ class AuroraController(QObject):
             snap_manager=self.smart_guides,
         )
         self.clock_widget.configChanged.connect(self._on_subcomponent_changed)
-        self.clock_widget.openSettingsRequested.connect(lambda: self.open_settings("appearance"))
+        self.clock_widget.openSettingsRequested.connect(lambda: self.open_settings("widgets"))
 
         # 2. Native Dual-Core Taskbar Transparency Engine
         if "taskbar" in self.config and isinstance(self.config["taskbar"], dict):
@@ -305,12 +334,16 @@ class AuroraController(QObject):
         self.windows: list[AuroraBaseWindow] = []
         self.memo_card: AuroraMemoCard | None = None
         self.media_capsule: AuroraMediaCapsule | None = None
+        self.weather_widget: AuroraWeatherWidget | None = None
+        self.mouse_battery_tray: MouseBatteryTaskbarWidget | None = None
         self._build_all_windows()
         self._sync_memo_card(initial=True)
         self._sync_media_capsule(initial=True)
+        self._sync_weather_widget(initial=True)
+        self._sync_mouse_battery_tray()
         self._apply_initial_positions()
 
-        # Global Aurora Spotlight Search Overlay
+        # Global Aurora Spotlight Search Overlay (Apps & Commands)
         self.spotlight = AuroraSpotlightOverlay(
             icon_loader=self.icon_loader,
             partitions_provider=lambda: list(self.all_groups_meta.values()),
@@ -319,7 +352,11 @@ class AuroraController(QObject):
             font_maker=make_apple_font,
             theme_provider=self.get_current_theme_colors,
             settings_callback=lambda: self.open_settings("general"),
+            file_search_callback=self.toggle_file_search,
         )
+
+        # Standalone Built-in NTFS Full-Disk File Search Overlay (lazily created on first use)
+        self.file_search = None
 
         # Watch mapping folders for live updates
         self.fs_watcher = QFileSystemWatcher(self)
@@ -361,6 +398,7 @@ class AuroraController(QObject):
             self.force_show_and_showcase,
             self._on_explorer_restarted,
             self._on_display_topology_changed,
+            on_file_search=self.toggle_file_search,
         )
         self.hotkey_status = self.hotkey_receiver.apply_hotkeys(
             self.hotkeys_cfg.get("toggle_cards", ""),
@@ -368,14 +406,21 @@ class AuroraController(QObject):
             self.hotkeys_cfg.get("settings", ""),
             self.hotkeys_cfg.get("toggle_desktop_icons", ""),
             self.hotkeys_cfg.get("toggle_memo", ""),
+            self.hotkeys_cfg.get("file_search", ""),
         )
 
-        # Periodic light z-order guard + cold-boot shell readiness re-pin
+        # Periodic light z-order guard + cold-boot shell readiness re-pin + memory hygiene
         self.z_guard_timer = QTimer(self)
-        self.z_guard_timer.setInterval(4000)
+        self.z_guard_timer.setInterval(5000)
         self.z_guard_timer.timeout.connect(self._enforce_all_bottom)
         self.z_guard_timer.start()
         QTimer.singleShot(2000, self._on_explorer_restarted)
+        QTimer.singleShot(6000, self._background_trim_if_idle)
+
+        self._mem_maint_timer = QTimer(self)
+        self._mem_maint_timer.setInterval(600_000)
+        self._mem_maint_timer.timeout.connect(self._background_trim_if_idle)
+        self._mem_maint_timer.start()
 
         self._setup_tray()
 
@@ -385,6 +430,8 @@ class AuroraController(QObject):
             self.memo_card.show()
         if self.media_capsule and self.show_media_capsule:
             self.media_capsule.show()
+        if self.weather_widget and self.show_weather_widget:
+            self.weather_widget.show()
         if self.clock_cfg.get("enabled", True):
             self.clock_widget.show()
 
@@ -401,6 +448,7 @@ class AuroraController(QObject):
             QTimer.singleShot(120, lambda: self.open_settings("general"))
 
     def _on_subcomponent_changed(self):
+        self._refresh_tray_labels()
         self._save_config()
         self.stateChanged.emit()
 
@@ -607,6 +655,8 @@ class AuroraController(QObject):
                 snap_manager=self.smart_guides,
             )
             self.media_capsule.closeMediaRequested.connect(self.toggle_media_capsule)
+            self.media_capsule.heightAnimated.connect(self.reflow_vertical_stack)
+            self.media_capsule.expandStateChanged.connect(lambda _exp: self._enforce_desktop_z_order())
             self.media_capsule.positionChangedByUser.connect(lambda: self._on_user_dragged("__AURORA_MEDIA__"))
             if not initial and self.visible_state:
                 self.reflow_vertical_stack()
@@ -634,6 +684,93 @@ class AuroraController(QObject):
     def toggle_media_capsule(self):
         self.set_show_media_capsule(not self.show_media_capsule)
 
+    def _on_weather_city_changed(self, cfg: dict):
+        self.weather_cfg = dict(cfg)
+        self._save_config()
+
+    def _sync_weather_widget(self, initial: bool = False):
+        if self.show_weather_widget and self.weather_widget is None:
+            self.weather_widget = AuroraWeatherWidget(
+                weather_cfg=self.weather_cfg,
+                allow_drag_provider=lambda: not self.lock_positions,
+                theme_provider=self.get_current_theme_colors,
+                opacity_provider=self.get_current_glass_opacity,
+                snap_manager=self.smart_guides,
+            )
+            self.weather_widget.closeWeatherRequested.connect(self.toggle_weather_widget)
+            self.weather_widget.cityConfigChanged.connect(self._on_weather_city_changed)
+            self.weather_widget.positionChangedByUser.connect(lambda: self._on_user_dragged("__AURORA_WEATHER__"))
+            if not initial and self.visible_state:
+                self._place_widget_default_right(self.weather_widget, y_offset=206)
+                self.weather_widget.show()
+        elif not self.show_weather_widget and self.weather_widget is not None:
+            self.weather_widget.shutdown()
+            self.weather_widget.close()
+            self.weather_widget.deleteLater()
+            self.weather_widget = None
+            self.reflow_vertical_stack()
+
+    def set_show_weather_widget(self, show: bool):
+        show = bool(show)
+        if self.show_weather_widget == show:
+            return
+        self.show_weather_widget = show
+        self._sync_weather_widget(initial=False)
+        if hasattr(self, "act_weather_tray"):
+            self.act_weather_tray.blockSignals(True)
+            self.act_weather_tray.setChecked(self.show_weather_widget)
+            self.act_weather_tray.blockSignals(False)
+        self._save_config()
+        self.stateChanged.emit()
+
+    def toggle_weather_widget(self):
+        self.set_show_weather_widget(not self.show_weather_widget)
+
+    def _is_taskbar_visually_dark(self) -> bool:
+        return self.taskbar_engine._effective_mode_key() in ("clear", "acrylic_clear", "aurora_glass")
+
+    def _sync_mouse_battery_tray(self):
+        if self.show_mouse_battery_tray and self.mouse_battery_tray is None:
+            self.mouse_battery_tray = MouseBatteryTaskbarWidget(
+                is_dark_taskbar_provider=self._is_taskbar_visually_dark,
+                parent=None,
+            )
+            self.mouse_battery_tray.hideRequested.connect(lambda: self.set_show_mouse_battery_tray(False))
+            self.mouse_battery_tray.start()
+        elif not self.show_mouse_battery_tray and self.mouse_battery_tray is not None:
+            self.mouse_battery_tray.shutdown()
+            self.mouse_battery_tray.deleteLater()
+            self.mouse_battery_tray = None
+
+    def set_show_mouse_battery_tray(self, show: bool):
+        show = bool(show)
+        if self.show_mouse_battery_tray == show:
+            return
+        self.show_mouse_battery_tray = show
+        self._sync_mouse_battery_tray()
+        if hasattr(self, "act_mouse_bat_tray"):
+            self.act_mouse_bat_tray.blockSignals(True)
+            self.act_mouse_bat_tray.setChecked(self.show_mouse_battery_tray)
+            self.act_mouse_bat_tray.blockSignals(False)
+        self._save_config()
+        self.stateChanged.emit()
+
+    def toggle_mouse_battery_tray(self):
+        self.set_show_mouse_battery_tray(not self.show_mouse_battery_tray)
+
+    def _place_widget_default_right(self, w: AuroraBaseWindow, y_offset: int):
+        saved_pos = self.config.get("positions", {})
+        if w.group_key in saved_pos and len(saved_pos[w.group_key]) == 2:
+            w.move(int(saved_pos[w.group_key][0]), int(saved_pos[w.group_key][1]))
+            self.dragged_keys.add(w.group_key)
+            return
+        screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else None
+        rx = ((avail.x() + avail.width()) if avail else 1920) - w.width() - self.LEFT_MARGIN
+        ry = (avail.y() if avail else 0) + y_offset
+        w.move(max(8, rx), max(8, ry))
+        self.dragged_keys.add(w.group_key)
+
     def _load_config(self) -> dict:
         if CONFIG_PATH.exists():
             try:
@@ -647,7 +784,9 @@ class AuroraController(QObject):
         if self.memo_card is not None:
             positions["__AURORA_MEMO__"] = [self.memo_card.x(), self.memo_card.y()]
         if self.media_capsule is not None:
-            positions["__AURORA_MEDIA__"] = [self.media_capsule.x(), self.media_capsule.y()]
+            positions["__AURORA_MEDIA__"] = list(self.media_capsule.compact_anchor_pos())
+        if self.weather_widget is not None:
+            positions["__AURORA_WEATHER__"] = [self.weather_widget.x(), self.weather_widget.y()]
         pinned = dict(self.config.get("pinned", {}))
         for w in self.windows:
             if isinstance(w, CollapsibleAuroraCard):
@@ -662,6 +801,9 @@ class AuroraController(QObject):
             "show_memo": self.show_memo,
             "memo_pinned": self.memo_pinned,
             "show_media_capsule": self.show_media_capsule,
+            "show_weather_widget": self.show_weather_widget,
+            "weather": self.weather_cfg,
+            "show_mouse_battery_tray": self.show_mouse_battery_tray,
             "double_click_hide": self.double_click_hide,
             "hotkeys": self.hotkeys_cfg,
             "custom_icons": self.custom_icons,
@@ -684,6 +826,8 @@ class AuroraController(QObject):
             wins.append(self.memo_card)
         if self.media_capsule is not None and self.show_media_capsule:
             wins.append(self.media_capsule)
+        if self.weather_widget is not None and self.show_weather_widget:
+            wins.append(self.weather_widget)
         return wins
 
     def _all_snap_widgets(self) -> list[QWidget]:
@@ -694,6 +838,8 @@ class AuroraController(QObject):
 
     def _apply_initial_positions(self):
         saved_pos = self.config.get("positions", {})
+        if self.weather_widget is not None and "__AURORA_WEATHER__" not in saved_pos:
+            self._place_widget_default_right(self.weather_widget, y_offset=206)
         self.reflow_vertical_stack()
         for w in self._all_stackable_windows():
             if w.group_key in self.dragged_keys and w.group_key in saved_pos:
@@ -885,8 +1031,12 @@ class AuroraController(QObject):
                 col_x += self.CARD_W + self.COL_GAP
                 curr_y = start_y
 
-            if w.x() != col_x or w.y() != curr_y:
-                updates.append((int(w.winId()), col_x, curr_y, w.width(), w.height()))
+            is_media_island_active = (
+                w is self.media_capsule and (w._expanded or w._animating_expand)
+            )
+            if not is_media_island_active:
+                if w.x() != col_x or w.y() != curr_y:
+                    updates.append((int(w.winId()), col_x, curr_y, w.width(), w.height()))
 
             extra_gap = 2 if idx == 0 else 0
             curr_y += target_h + self.CARD_GAP + extra_gap
@@ -901,6 +1051,7 @@ class AuroraController(QObject):
         for w in self._all_stackable_windows():
             w.update()
         self.clock_widget.refresh()
+        self._refresh_tray_labels()
         self._save_config()
         self.stateChanged.emit()
 
@@ -916,9 +1067,52 @@ class AuroraController(QObject):
     # =========================================================================
     # Settings Center & Partition / Icon / Hotkey Management APIs
     # =========================================================================
+    def ensure_file_search(self) -> AuroraFileSearchOverlay:
+        if self.file_search is None:
+            self.file_search = AuroraFileSearchOverlay(
+                icon_loader=self.icon_loader,
+                launch_callback=launch_item,
+                open_loc_callback=lambda p: open_target_location(p, self.icon_loader),
+                font_maker=make_apple_font,
+                theme_provider=self.get_current_theme_colors,
+                switch_to_apps_callback=lambda: self.spotlight.toggle_spotlight(),
+            )
+        return self.file_search
+
+    def toggle_file_search(self):
+        self.ensure_file_search().toggle_file_search()
+
+    def get_memory_stats_mb(self) -> tuple[float, float]:
+        return get_process_memory_mb()
+
+    def optimize_memory(self) -> tuple[float, float]:
+        if self.file_search is not None and not self.file_search.isVisible():
+            self.file_search.release_if_idle()
+        if self.spotlight is not None and not self.spotlight.isVisible():
+            self.spotlight.result_list.set_entries([])
+        self.icon_loader.trim_mem_cache()
+        gc.collect()
+        return trim_process_working_set(run_gc=False)
+
+    def _background_trim_if_idle(self):
+        if (
+            (self.settings_win is None or not self.settings_win.isVisible())
+            and (self.spotlight is None or not self.spotlight.isVisible())
+            and (self.file_search is None or not self.file_search.isVisible())
+        ):
+            if self.file_search is not None:
+                self.file_search.release_if_idle()
+            trim_process_working_set(run_gc=True)
+
+    def _on_settings_closed(self):
+        self.settings_win = None
+        QTimer.singleShot(250, lambda: trim_process_working_set(run_gc=True))
+
     def open_settings(self, page_key: str = "general", target: object = None):
         if self.spotlight.isVisible():
-            self.spotlight.close()
+            self.spotlight.dismiss()
+        if self.file_search is not None and self.file_search.isVisible():
+            self.file_search.dismiss()
         user32.AllowSetForegroundWindow(ASFW_ANY)
         if self.settings_win is None:
             self.settings_win = AuroraSettingsWindow(self)
@@ -1282,6 +1476,7 @@ class AuroraController(QObject):
         *,
         double_ctrl_spotlight: bool | None = None,
         spotlight: str | None = None,
+        file_search: str | None = None,
         toggle_cards: str | None = None,
         toggle_desktop_icons: str | None = None,
         toggle_memo: str | None = None,
@@ -1295,6 +1490,8 @@ class AuroraController(QObject):
                 self.ctrl_watcher.stop()
         if spotlight is not None:
             self.hotkeys_cfg["spotlight"] = spotlight.strip()
+        if file_search is not None:
+            self.hotkeys_cfg["file_search"] = file_search.strip()
         if toggle_cards is not None:
             self.hotkeys_cfg["toggle_cards"] = toggle_cards.strip()
         if toggle_desktop_icons is not None:
@@ -1310,6 +1507,7 @@ class AuroraController(QObject):
             self.hotkeys_cfg.get("settings", ""),
             self.hotkeys_cfg.get("toggle_desktop_icons", ""),
             self.hotkeys_cfg.get("toggle_memo", ""),
+            self.hotkeys_cfg.get("file_search", ""),
         )
         self._refresh_tray_labels()
         self._save_config()
@@ -1319,6 +1517,7 @@ class AuroraController(QObject):
         return self.update_hotkeys(
             double_ctrl_spotlight=DEFAULT_HOTKEYS["double_ctrl_spotlight"],
             spotlight=DEFAULT_HOTKEYS["spotlight"],
+            file_search=DEFAULT_HOTKEYS["file_search"],
             toggle_cards=DEFAULT_HOTKEYS["toggle_cards"],
             toggle_desktop_icons=DEFAULT_HOTKEYS["toggle_desktop_icons"],
             toggle_memo=DEFAULT_HOTKEYS["toggle_memo"],
@@ -1396,6 +1595,8 @@ class AuroraController(QObject):
             hwnds.add(int(self.clock_widget.winId()))
         if self.spotlight is not None and self.spotlight.isVisible():
             hwnds.add(int(self.spotlight.winId()))
+        if self.file_search is not None and self.file_search.isVisible():
+            hwnds.add(int(self.file_search.winId()))
         if self.settings_win is not None and self.settings_win.isVisible():
             hwnds.add(int(self.settings_win.winId()))
         return hwnds
@@ -1405,6 +1606,8 @@ class AuroraController(QObject):
         self.smart_guides.end_drag(immediate=True)
         if self.spotlight is not None and self.spotlight.isVisible():
             self.spotlight.dismiss()
+        if self.file_search is not None and self.file_search.isVisible():
+            self.file_search.dismiss()
         # Pause Win32 taskbar DWM calls while Windows/Explorer rebuilds display topology
         self.taskbar_engine.pause_for_display_change(2.2)
         self._display_recovery_timer.start()
@@ -1446,6 +1649,8 @@ class AuroraController(QObject):
 
         if self.spotlight is not None:
             self.spotlight._acrylic_ready = False
+        if self.file_search is not None:
+            self.file_search._acrylic_ready = False
 
         # 2. Re-apply taskbar transparency safely after the pause window expires
         QTimer.singleShot(800, lambda: self.taskbar_engine.apply_all(force_reset_blur=True))
@@ -1463,6 +1668,29 @@ class AuroraController(QObject):
         if hasattr(self, "tray") and not self.tray.isVisible():
             self.tray.show()
 
+    def _enforce_desktop_z_order(self):
+        if self._display_recovery_timer.isActive():
+            return
+
+        # First HWND sent to HWND_BOTTOM ends up highest among desktop widgets; last ends up lowest.
+        media_on_top = (
+            self.visible_state
+            and self.media_capsule is not None
+            and self.media_capsule.isVisible()
+            and (self.media_capsule._expanded or self.media_capsule._animating_expand)
+        )
+        if media_on_top:
+            send_to_bottom(int(self.media_capsule.winId()))
+
+        if self.visible_state:
+            for w in self._all_stackable_windows():
+                if media_on_top and w is self.media_capsule:
+                    continue
+                send_to_bottom(int(w.winId()))
+
+        if self.clock_widget.isVisible():
+            send_to_bottom(int(self.clock_widget.winId()))
+
     def _enforce_all_bottom(self):
         if self._display_recovery_timer.isActive():
             return
@@ -1475,12 +1703,7 @@ class AuroraController(QObject):
                     if tile._is_recycle_bin:
                         tile.refresh_dynamic_icon()
 
-        if self.clock_widget.isVisible():
-            send_to_bottom(int(self.clock_widget.winId()))
-        if not self.visible_state:
-            return
-        for w in self._all_stackable_windows():
-            send_to_bottom(int(w.winId()))
+        self._enforce_desktop_z_order()
 
     def force_show_and_showcase(self):
         if not self.visible_state:
@@ -1597,7 +1820,7 @@ class AuroraController(QObject):
         self.stateChanged.emit()
 
     # =========================================================================
-    # Clean, Slim System Tray Menu (heavy settings live in AuroraSettingsWindow)
+    # Clean, Grouped System Tray Menu (heavy settings live in AuroraSettingsWindow)
     # =========================================================================
     def _setup_tray(self):
         icon_file = ICON_ICO_PATH if ICON_ICO_PATH.exists() else ICON_PNG_PATH
@@ -1615,11 +1838,14 @@ class AuroraController(QObject):
         menu = QMenu()
         menu.setStyleSheet(MENU_QSS)
 
-        self.act_settings = menu.addAction("⚙️ 打开主控台...")
+        self.act_settings = menu.addAction("⚙️ 打开极光主控台...")
         self.act_settings.triggered.connect(lambda: self.open_settings("general"))
 
-        self.act_spot = menu.addAction("🔍 极光全局搜索")
+        self.act_spot = menu.addAction("🔍 极光应用搜索")
         self.act_spot.triggered.connect(self.spotlight.toggle_spotlight)
+
+        self.act_file_search = menu.addAction("📂 全盘文件秒搜")
+        self.act_file_search.triggered.connect(self.toggle_file_search)
 
         menu.addSeparator()
 
@@ -1628,20 +1854,69 @@ class AuroraController(QObject):
         self.act_desk_icons.setChecked(self.are_desktop_icons_hidden())
         self.act_desk_icons.triggered.connect(self.set_hide_desktop_icons)
 
-        self.act_memo_tray = menu.addAction("📝 极光速记便签")
-        self.act_memo_tray.setCheckable(True)
-        self.act_memo_tray.setChecked(self.show_memo)
-        self.act_memo_tray.triggered.connect(self.set_show_memo)
+        self.act_vis = menu.addAction("🙈 隐藏全部桌面卡片")
+        self.act_vis.triggered.connect(self.toggle_all_visibility)
 
-        self.act_media_tray = menu.addAction("🎵 极光媒体播放胶囊")
+        widgets_menu = menu.addMenu("🧩 桌面组件")
+        widgets_menu.setStyleSheet(MENU_QSS)
+
+        self.act_media_tray = widgets_menu.addAction("🎵 极光媒体播放胶囊")
         self.act_media_tray.setCheckable(True)
         self.act_media_tray.setChecked(self.show_media_capsule)
         self.act_media_tray.triggered.connect(self.set_show_media_capsule)
 
-        self.act_vis = menu.addAction("🙈 隐藏全部桌面卡片")
-        self.act_vis.triggered.connect(self.toggle_all_visibility)
+        self.act_weather_tray = widgets_menu.addAction("🌤 极光天气小组件")
+        self.act_weather_tray.setCheckable(True)
+        self.act_weather_tray.setChecked(self.show_weather_widget)
+        self.act_weather_tray.triggered.connect(self.set_show_weather_widget)
+
+        self.act_clock_tray = widgets_menu.addAction("🕒 桌面艺术时钟")
+        self.act_clock_tray.setCheckable(True)
+        self.act_clock_tray.setChecked(bool(self.clock_cfg.get("enabled", True)))
+        self.act_clock_tray.triggered.connect(lambda checked: self.clock_widget._set_enabled(bool(checked)))
+
+        self.act_memo_tray = widgets_menu.addAction("📝 极光速记便签")
+        self.act_memo_tray.setCheckable(True)
+        self.act_memo_tray.setChecked(self.show_memo)
+        self.act_memo_tray.triggered.connect(self.set_show_memo)
+
+        self.act_mouse_bat_tray = widgets_menu.addAction("🖱️ 任务栏鼠标电量")
+        self.act_mouse_bat_tray.setCheckable(True)
+        self.act_mouse_bat_tray.setChecked(self.show_mouse_battery_tray)
+        self.act_mouse_bat_tray.triggered.connect(self.set_show_mouse_battery_tray)
+
+        look_menu = menu.addMenu("🎨 外观与任务栏")
+        look_menu.setStyleSheet(MENU_QSS)
+
+        theme_grp = QActionGroup(menu)
+        theme_grp.setExclusive(True)
+        self._tray_theme_actions: dict = {}
+        for t_key, (_, _, _, t_label) in AURORA_THEMES.items():
+            a = look_menu.addAction(t_label)
+            a.setCheckable(True)
+            a.setChecked(t_key == self.theme_key)
+            theme_grp.addAction(a)
+            a.triggered.connect(lambda checked=False, k=t_key: self.set_aurora_theme(k))
+            self._tray_theme_actions[t_key] = a
+
+        look_menu.addSeparator()
+
+        tb_grp = QActionGroup(menu)
+        tb_grp.setExclusive(True)
+        self._tray_tb_actions: dict = {}
+        cur_tb_mode = self.taskbar_cfg.get("mode", "clear")
+        for m_key, (m_label, _) in TASKBAR_MODES.items():
+            a = look_menu.addAction(m_label)
+            a.setCheckable(True)
+            a.setChecked(m_key == cur_tb_mode)
+            tb_grp.addAction(a)
+            a.triggered.connect(lambda checked=False, k=m_key: self.taskbar_engine._set_mode(k))
+            self._tray_tb_actions[m_key] = a
 
         menu.addSeparator()
+
+        self.act_opt_mem = menu.addAction("🧹 释放后台内存")
+        self.act_opt_mem.triggered.connect(self._on_tray_optimize_memory)
 
         self.act_update = menu.addAction("🔄 检查更新")
         self.act_update.triggered.connect(self.update_checker.check)
@@ -1653,6 +1928,16 @@ class AuroraController(QObject):
         self.tray.activated.connect(self._on_tray_activated)
         self._refresh_tray_labels()
         self.tray.show()
+
+    def _on_tray_optimize_memory(self):
+        ws, priv = self.optimize_memory()
+        if hasattr(self, "tray"):
+            self.tray.showMessage(
+                "Aurora Desktop",
+                f"后台内存已清理完成（工作集 {ws:.1f} MB / 专用内存 {priv:.1f} MB）",
+                QSystemTrayIcon.Information,
+                2500,
+            )
 
     def _refresh_tray_labels(self):
         spot_hk = self.hotkeys_cfg.get("spotlight", "")
@@ -1673,15 +1958,50 @@ class AuroraController(QObject):
         memo_hk = self.hotkeys_cfg.get("toggle_memo", "")
         memo_suffix = f" ({format_hotkey_label(memo_hk)})" if memo_hk else ""
 
+        file_hk = self.hotkeys_cfg.get("file_search", "")
+        file_suffix = f" ({format_hotkey_label(file_hk)})" if file_hk else ""
+
         if hasattr(self, "act_spot"):
-            self.act_spot.setText(f"🔍 极光全局搜索{spot_suffix}")
+            self.act_spot.setText(f"🔍 极光应用搜索{spot_suffix}")
+        if hasattr(self, "act_file_search"):
+            self.act_file_search.setText(f"📂 全盘文件秒搜{file_suffix}")
         if hasattr(self, "act_desk_icons"):
             self.act_desk_icons.blockSignals(True)
             self.act_desk_icons.setChecked(self.are_desktop_icons_hidden())
             self.act_desk_icons.setText(f"✨ 接管纯净桌面 (隐藏系统图标){desk_suffix}")
             self.act_desk_icons.blockSignals(False)
         if hasattr(self, "act_memo_tray"):
+            self.act_memo_tray.blockSignals(True)
+            self.act_memo_tray.setChecked(self.show_memo)
             self.act_memo_tray.setText(f"📝 极光速记便签{memo_suffix}")
+            self.act_memo_tray.blockSignals(False)
+        if hasattr(self, "act_clock_tray"):
+            self.act_clock_tray.blockSignals(True)
+            self.act_clock_tray.setChecked(bool(self.clock_cfg.get("enabled", True)))
+            self.act_clock_tray.blockSignals(False)
+        if hasattr(self, "act_media_tray"):
+            self.act_media_tray.blockSignals(True)
+            self.act_media_tray.setChecked(self.show_media_capsule)
+            self.act_media_tray.blockSignals(False)
+        if hasattr(self, "act_weather_tray"):
+            self.act_weather_tray.blockSignals(True)
+            self.act_weather_tray.setChecked(self.show_weather_widget)
+            self.act_weather_tray.blockSignals(False)
+        if hasattr(self, "act_mouse_bat_tray"):
+            self.act_mouse_bat_tray.blockSignals(True)
+            self.act_mouse_bat_tray.setChecked(self.show_mouse_battery_tray)
+            self.act_mouse_bat_tray.blockSignals(False)
+        if hasattr(self, "_tray_theme_actions"):
+            for k, act in self._tray_theme_actions.items():
+                act.blockSignals(True)
+                act.setChecked(k == self.theme_key)
+                act.blockSignals(False)
+        if hasattr(self, "_tray_tb_actions"):
+            cur_tb_mode = self.taskbar_cfg.get("mode", "clear")
+            for k, act in self._tray_tb_actions.items():
+                act.blockSignals(True)
+                act.setChecked(k == cur_tb_mode)
+                act.blockSignals(False)
         if hasattr(self, "act_vis"):
             verb = "🙈 隐藏全部桌面卡片" if self.visible_state else "✨ 显示全部桌面卡片"
             self.act_vis.setText(f"{verb}{tog_suffix}")
@@ -1748,6 +2068,8 @@ class AuroraController(QObject):
         # Safely restore native Windows desktop icons if Aurora was hiding them
         if self.hide_desktop_icons:
             set_system_desktop_icons_visible(True)
+        self._mem_maint_timer.stop()
+        self.z_guard_timer.stop()
         self.dbl_watcher.stop()
         self.ctrl_watcher.stop()
         self.hotkey_receiver.cleanup()
@@ -1756,8 +2078,16 @@ class AuroraController(QObject):
         if self.media_capsule is not None:
             self.media_capsule.shutdown()
             self.media_capsule.close()
+        if self.weather_widget is not None:
+            self.weather_widget.shutdown()
+            self.weather_widget.close()
+        if self.mouse_battery_tray is not None:
+            self.mouse_battery_tray.shutdown()
         self.smart_guides.close()
         self.spotlight.close()
+        if self.file_search is not None:
+            self.file_search.shutdown()
+            self.file_search.close()
         self.clock_widget.close()
         self.tray.hide()
         self.app.quit()
