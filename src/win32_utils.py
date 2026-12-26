@@ -10,6 +10,7 @@ dwmapi = ctypes.windll.dwmapi
 kernel32 = ctypes.windll.kernel32
 oleacc = ctypes.windll.oleacc
 psapi = ctypes.windll.psapi
+shell32 = ctypes.windll.shell32
 
 # 64-bit safe types
 LRESULT = ctypes.c_ssize_t
@@ -32,8 +33,13 @@ WS_EX_NOACTIVATE = 0x08000000
 WS_EX_LAYERED = 0x00080000
 LWA_ALPHA = 0x00000002
 GW_OWNER = 4
+GW_HWNDNEXT = 2
+MONITOR_DEFAULTTOPRIMARY = 1
 MONITOR_DEFAULTTONEAREST = 2
 MONITORINFOF_PRIMARY = 1
+
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+QUNS_PRESENTATION_MODE = 4
 
 HWND_BOTTOM = wintypes.HWND(1)
 SWP_NOSIZE = 0x0001
@@ -51,6 +57,10 @@ WM_SYSCOMMAND = 0x0112
 WM_COMMAND = 0x0111
 WM_HOTKEY = 0x0312
 WM_DISPLAYCHANGE = 0x007E
+WM_POWERBROADCAST = 0x0218
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMPOWERSTATUSCHANGE = 0x000A
+PBT_APMRESUMEAUTOMATIC = 0x0012
 SC_MINIMIZE = 0xF020
 SHELL_TOGGLE_DESKTOP_ICONS_CMD = 0x7402
 
@@ -338,6 +348,15 @@ user32.GetLayeredWindowAttributes.restype = wintypes.BOOL
 user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.MonitorFromWindow.restype = wintypes.HMONITOR
 
+user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+user32.MonitorFromPoint.restype = wintypes.HMONITOR
+
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+
+shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
+shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+
 user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
 user32.GetMonitorInfoW.restype = wintypes.BOOL
 
@@ -481,21 +500,22 @@ _IGNORED_MAX_CLASSES = {
 }
 
 
-def has_maximized_app_window(own_hwnds: set[int] | None = None) -> bool:
-    """Return True only when a real, visible, uncloaked app window is maximized IN FRONT OF the desktop.
+def get_maximized_app_monitors(own_hwnds: set[int] | None = None) -> set[int]:
+    """Return the set of HMONITOR handles that currently have a real, visible, uncloaked
+    maximized app window in front of the desktop.
 
     Walks top-to-bottom Z-order via EnumWindows and stops immediately upon reaching the
     Desktop Shell Host (Progman/WorkerW), so pressing Win+D (Show Desktop) immediately
-    returns False and restores a crystal-clear taskbar. Also filters out gaming/recording
-    overlays (e.g. NVIDIA GeForce Overlay), transparent layered hosts, and cloaked UWP apps.
+    returns an empty set and restores crystal-clear taskbars on all monitors. Also filters
+    out gaming/recording overlays (e.g. NVIDIA GeForce Overlay), transparent layered hosts,
+    and cloaked UWP apps.
     """
     skip = own_hwnds or set()
     host_hwnd, defview_hwnd, listview_hwnd = find_desktop_shell_host()
     desktop_barrier = {h for h in (host_hwnd, defview_hwnd, listview_hwnd) if h}
-    found = False
+    monitors: set[int] = set()
 
     def _enum_cb(hwnd, _lparam):
-        nonlocal found
         if not hwnd:
             return True
         # Z-order barrier: anything below the desktop wallpaper/icon host is hidden behind Win+D!
@@ -547,17 +567,186 @@ def has_maximized_app_window(own_hwnds: set[int] | None = None) -> bool:
             if (rc.right - rc.left) < 600 or (rc.bottom - rc.top) < 400:
                 return True
 
-        # Check primary monitor so maximized apps on secondary screens don't darken a clean primary desktop
         hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
         if hmon:
-            mi = MONITORINFO()
-            mi.cbSize = ctypes.sizeof(MONITORINFO)
-            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-                if not (mi.dwFlags & MONITORINFOF_PRIMARY):
+            monitors.add(int(hmon))
+        return True
+
+    cb = WNDENUMPROC(_enum_cb)
+    user32.EnumWindows(cb, 0)
+    return monitors
+
+
+def has_maximized_app_window(own_hwnds: set[int] | None = None) -> bool:
+    """Return True when a real, visible, uncloaked app window is maximized on the primary monitor."""
+    monitors = get_maximized_app_monitors(own_hwnds)
+    if not monitors:
+        return False
+    primary = user32.MonitorFromPoint(wintypes.POINT(0, 0), MONITOR_DEFAULTTOPRIMARY)
+    if primary and int(primary) in monitors:
+        return True
+    for hmon in monitors:
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)) and (mi.dwFlags & MONITORINFOF_PRIMARY):
+            return True
+    return False
+
+
+_IGNORED_FULLSCREEN_CLASSES = _IGNORED_MAX_CLASSES | {
+    "TopLevelWindowForOverflowXamlIsland",
+    "NotifyIconOverflowWindow",
+    "TaskListThumbnailWnd",
+    "Shell_InputSwitchTopLevelWindow",
+    "IME",
+    "MSCTFIME UI",
+}
+
+
+def is_rect_covering_monitor(
+    win_rect: tuple[int, int, int, int],
+    mon_rect: tuple[int, int, int, int],
+    tolerance: int = 2,
+) -> bool:
+    """Return True iff non-empty `win_rect` covers all edges of `mon_rect` within `tolerance` pixels."""
+    wl, wt, wr, wb = win_rect
+    ml, mt, mr, mb = mon_rect
+    if wr <= wl or wb <= wt or mr <= ml or mb <= mt:
+        return False
+    return (
+        wl <= ml + tolerance
+        and wt <= mt + tolerance
+        and wr >= mr - tolerance
+        and wb >= mb - tolerance
+    )
+
+
+def is_taskbar_autohide_work_area(
+    mon_rect: tuple[int, int, int, int],
+    work_rect: tuple[int, int, int, int],
+    tolerance: int = 4,
+) -> bool:
+    """Return True when primary monitor work area nearly equals full monitor bounds (auto-hide taskbar)."""
+    ml, mt, mr, mb = mon_rect
+    wl, wt, wr, wb = work_rect
+    return (
+        abs(wl - ml) <= tolerance
+        and abs(wt - mt) <= tolerance
+        and abs(wr - mr) <= tolerance
+        and abs(wb - mb) <= tolerance
+    )
+
+
+def get_primary_monitor_rects() -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None:
+    """Return (rcMonitor, rcWork) in raw physical pixels for the primary monitor."""
+    hmon = user32.MonitorFromPoint(wintypes.POINT(0, 0), MONITOR_DEFAULTTOPRIMARY)
+    if not hmon:
+        return None
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        return None
+    rm = mi.rcMonitor
+    rw = mi.rcWork
+    return (rm.left, rm.top, rm.right, rm.bottom), (rw.left, rw.top, rw.right, rw.bottom)
+
+
+def is_window_below_hwnd(hwnd: int, reference_hwnd: int, max_steps: int = 64) -> bool:
+    """Return True if `hwnd` sits strictly below `reference_hwnd` in the Win32 Z-order."""
+    if not hwnd or not reference_hwnd or hwnd == reference_hwnd:
+        return False
+    cur = hwnd
+    for _ in range(max_steps):
+        cur = user32.GetWindow(cur, GW_HWNDNEXT)
+        if not cur:
+            break
+        if int(cur) == int(reference_hwnd):
+            return False
+    cur = reference_hwnd
+    for _ in range(max_steps):
+        cur = user32.GetWindow(cur, GW_HWNDNEXT)
+        if not cur:
+            break
+        if int(cur) == int(hwnd):
+            return True
+    return False
+
+
+def is_fullscreen_app_on_primary_monitor(own_hwnds: set[int] | None = None) -> bool:
+    """Return True when a game, media player, or fullscreen app covers the primary monitor.
+
+    Combines SHQueryUserNotificationState (D3D exclusive fullscreen / presentation mode) with
+    raw physical-pixel Z-order inspection so borderless-fullscreen games are detected accurately
+    even with fractional DPI scaling or while focus momentarily shifts on multi-monitor setups.
+    Note: QUNS_BUSY (2) is intentionally not treated as fullscreen because Windows can report it
+    on a normal desktop.
+    """
+    try:
+        qstate = ctypes.c_int(0)
+        if shell32.SHQueryUserNotificationState(ctypes.byref(qstate)) == 0:
+            if qstate.value in (QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE):
+                return True
+    except Exception:
+        pass
+
+    rects = get_primary_monitor_rects()
+    if rects is None:
+        return False
+    mon_rect, work_rect = rects
+    autohide = is_taskbar_autohide_work_area(mon_rect, work_rect)
+    tray_hwnd = int(user32.FindWindowW("Shell_TrayWnd", None) or 0)
+
+    skip = own_hwnds or set()
+    host_hwnd, defview_hwnd, listview_hwnd = find_desktop_shell_host()
+    desktop_barrier = {h for h in (host_hwnd, defview_hwnd, listview_hwnd) if h}
+    seen_tray = False
+    found = False
+
+    def _enum_cb(hwnd, _lparam):
+        nonlocal seen_tray, found
+        if not hwnd:
+            return True
+        if hwnd in desktop_barrier:
+            return False
+        if tray_hwnd and int(hwnd) == tray_hwnd:
+            seen_tray = True
+            return True
+        if hwnd in skip or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+
+        cls = get_window_class(hwnd)
+        if not cls or cls in _IGNORED_FULLSCREEN_CLASSES:
+            return True
+
+        ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        if (ex & WS_EX_TOOLWINDOW) and not (ex & WS_EX_APPWINDOW):
+            return True
+        if (ex & WS_EX_NOACTIVATE) or (ex & WS_EX_TRANSPARENT):
+            return True
+
+        if ex & WS_EX_LAYERED:
+            cr = wintypes.COLORREF(0)
+            alpha = wintypes.BYTE(255)
+            lwa_flags = wintypes.DWORD(0)
+            if user32.GetLayeredWindowAttributes(hwnd, ctypes.byref(cr), ctypes.byref(alpha), ctypes.byref(lwa_flags)):
+                if (lwa_flags.value & LWA_ALPHA) and alpha.value < 120:
                     return True
 
-        found = True
-        return False
+        cloaked = ctypes.c_int(0)
+        hr = dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        if hr == 0 and cloaked.value != 0:
+            return True
+
+        rc = wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            if is_rect_covering_monitor((rc.left, rc.top, rc.right, rc.bottom), mon_rect, tolerance=2):
+                if autohide:
+                    style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+                    if seen_tray and user32.IsZoomed(hwnd) and (style & WS_CAPTION):
+                        return True
+                found = True
+                return False
+        return True
 
     cb = WNDENUMPROC(_enum_cb)
     user32.EnumWindows(cb, 0)
@@ -921,3 +1110,455 @@ def trim_process_working_set(run_gc: bool = True) -> tuple[float, float]:
     except Exception:
         pass
     return get_process_memory_mb()
+
+
+# =============================================================================
+# Windows 10 / 11 (23H2 / 24H2 / 26H2) Multi-Monitor Wallpaper Layer Helpers
+# =============================================================================
+
+WS_CHILD = 0x40000000
+WS_POPUP = 0x80000000
+WS_VISIBLE = 0x10000000
+WS_CLIPSIBLINGS = 0x04000000
+WS_CLIPCHILDREN = 0x02000000
+WS_BORDER = 0x00800000
+WS_DLGFRAME = 0x00400000
+
+HWND_TOP = wintypes.HWND(0)
+SWP_SHOWWINDOW = 0x0040
+SMTO_NORMAL = 0x0000
+SPI_GETDESKWALLPAPER = 0x0073
+SPI_SETDESKWALLPAPER = 0x0014
+SPIF_UPDATEINIFILE = 0x01
+SPIF_SENDCHANGE = 0x02
+
+MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL,
+    wintypes.HMONITOR,
+    wintypes.HDC,
+    ctypes.POINTER(wintypes.RECT),
+    wintypes.LPARAM,
+)
+
+
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+        ("szDevice", wintypes.WCHAR * 32),
+    ]
+
+
+class DISPLAY_DEVICEW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("DeviceName", wintypes.WCHAR * 32),
+        ("DeviceString", wintypes.WCHAR * 128),
+        ("StateFlags", wintypes.DWORD),
+        ("DeviceID", wintypes.WCHAR * 128),
+        ("DeviceKey", wintypes.WCHAR * 128),
+    ]
+
+
+user32.EnumDisplayMonitors.argtypes = [
+    wintypes.HDC,
+    ctypes.POINTER(wintypes.RECT),
+    MONITORENUMPROC,
+    wintypes.LPARAM,
+]
+user32.EnumDisplayMonitors.restype = wintypes.BOOL
+
+user32.EnumDisplayDevicesW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    ctypes.POINTER(DISPLAY_DEVICEW),
+    wintypes.DWORD,
+]
+user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.POINTER(ULONG_PTR),
+]
+user32.SendMessageTimeoutW.restype = LRESULT
+
+user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+user32.SetParent.restype = wintypes.HWND
+
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+
+user32.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
+user32.InvalidateRect.restype = wintypes.BOOL
+
+user32.UpdateWindow.argtypes = [wintypes.HWND]
+user32.UpdateWindow.restype = wintypes.BOOL
+
+user32.SetLayeredWindowAttributes.argtypes = [
+    wintypes.HWND,
+    wintypes.COLORREF,
+    wintypes.BYTE,
+    wintypes.DWORD,
+]
+user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+
+user32.SystemParametersInfoW.argtypes = [
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.c_void_p,
+    wintypes.UINT,
+]
+user32.SystemParametersInfoW.restype = wintypes.BOOL
+
+
+def get_physical_monitors() -> list[dict]:
+    """Enumerate all active physical monitors in raw physical pixel coordinates.
+
+    Sorted deterministically with primary monitor first, then left-to-right, top-to-bottom.
+    """
+    monitors: list[dict] = []
+
+    def _cb(hmon, _hdc, _lprect, _lparam):
+        info = MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(MONITORINFOEXW)
+        if not user32.GetMonitorInfoW(hmon, ctypes.cast(ctypes.byref(info), ctypes.POINTER(MONITORINFO))):
+            return True
+        rm = info.rcMonitor
+        rw = info.rcWork
+        dev = str(info.szDevice or "").strip()
+        is_primary = bool(info.dwFlags & MONITORINFOF_PRIMARY)
+
+        friendly = ""
+        dev_id = ""
+        try:
+            dd = DISPLAY_DEVICEW()
+            dd.cb = ctypes.sizeof(DISPLAY_DEVICEW)
+            if dev and user32.EnumDisplayDevicesW(dev, 0, ctypes.byref(dd), 0):
+                friendly = str(dd.DeviceString or "").strip()
+                dev_id = str(dd.DeviceID or "").strip()
+        except Exception:
+            pass
+
+        rect = (int(rm.left), int(rm.top), int(rm.right), int(rm.bottom))
+        work_rect = (int(rw.left), int(rw.top), int(rw.right), int(rw.bottom))
+        w = max(1, rect[2] - rect[0])
+        h = max(1, rect[3] - rect[1])
+        monitors.append({
+            "hmonitor": int(hmon),
+            "device": dev,
+            "device_id": dev_id,
+            "friendly": friendly,
+            "rect": rect,
+            "work_rect": work_rect,
+            "width": w,
+            "height": h,
+            "is_primary": is_primary,
+        })
+        return True
+
+    cb = MONITORENUMPROC(_cb)
+    user32.EnumDisplayMonitors(None, None, cb, 0)
+
+    monitors.sort(key=lambda m: (0 if m["is_primary"] else 1, m["rect"][0], m["rect"][1]))
+    for idx, m in enumerate(monitors):
+        m["index"] = idx
+        # Stable key prefers device name (e.g. \\.\DISPLAY1) so assignments survive restarts
+        m["key"] = m["device"] or f"MONITOR_{idx}"
+        role = "主屏" if m["is_primary"] else f"副屏 {idx}"
+        m["label"] = f"{role} ({m['width']}×{m['height']})"
+    return monitors
+
+
+def find_wallpaper_workerw(spawn: bool = True) -> int:
+    """Locate the desktop wallpaper WorkerW window behind SHELLDLL_DefView.
+
+    Supports both:
+      - Windows 11 24H2 / 26H2+ ("Raised Desktop"): WorkerW is a direct child of Progman
+        sitting strictly behind SHELLDLL_DefView.
+      - Classic Windows 10 / 11 23H2: WorkerW is a top-level sibling window behind the
+        top-level host containing SHELLDLL_DefView.
+    """
+    progman = user32.FindWindowW("Progman", None)
+    if not progman:
+        return 0
+
+    if spawn:
+        result = ULONG_PTR(0)
+        # 0x052C tells Explorer to spawn/ensure the wallpaper WorkerW layer
+        user32.SendMessageTimeoutW(progman, 0x052C, 0x0D, 0x01, SMTO_NORMAL, 1000, ctypes.byref(result))
+        user32.SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, ctypes.byref(result))
+
+    # 1. Windows 11 24H2 / 26H2+ Raised Desktop: direct child WorkerW under Progman
+    defview_in_progman = user32.FindWindowExW(progman, None, "SHELLDLL_DefView", None)
+    if defview_in_progman:
+        worker_child = user32.FindWindowExW(progman, defview_in_progman, "WorkerW", None)
+        if worker_child and user32.IsWindow(worker_child):
+            return int(worker_child)
+        worker_child = user32.FindWindowExW(progman, None, "WorkerW", None)
+        if worker_child and user32.IsWindow(worker_child):
+            return int(worker_child)
+
+    # 2. Classic Windows 10 / Win11 23H2: top-level WorkerW after the window hosting SHELLDLL_DefView
+    found_worker = 0
+
+    def _enum_cb(hwnd, _lparam):
+        nonlocal found_worker
+        if not hwnd:
+            return True
+        dv = user32.FindWindowExW(hwnd, None, "SHELLDLL_DefView", None)
+        if dv:
+            w = user32.FindWindowExW(None, hwnd, "WorkerW", None)
+            if w and user32.IsWindow(w):
+                found_worker = int(w)
+                return False
+        return True
+
+    cb = WNDENUMPROC(_enum_cb)
+    user32.EnumWindows(cb, 0)
+    if found_worker:
+        return found_worker
+
+    # 3. Last resort: Progman itself if WorkerW wasn't created
+    return int(progman)
+
+
+def attach_window_to_wallpaper_layer(hwnd: int, phys_rect: tuple[int, int, int, int]) -> bool:
+    """Reparent `hwnd` into the desktop wallpaper layer at exact physical coordinates.
+
+    Handles both:
+      - Windows 11 24H2 / 26H2+ ("Raised Desktop", Build 26100/26300+):
+        `Progman` hosts `SHELLDLL_DefView` directly and carries `WS_EX_NOREDIRECTIONBITMAP`.
+        A wallpaper window MUST be parented to `Progman`, given `WS_EX_LAYERED` with
+        `LWA_ALPHA=255` so DWM composites its surface, and Z-ordered immediately after
+        `SHELLDLL_DefView` (strictly below desktop icons & widgets, above default WorkerW).
+      - Classic Windows 10 / Windows 11 23H2:
+        Parented to the top-level `WorkerW` behind the `SHELLDLL_DefView` host.
+
+    Also handles mixed-DPI setups and negative virtual-desktop offsets cleanly.
+    """
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+
+    progman = user32.FindWindowW("Progman", None)
+    if not progman or not user32.IsWindow(progman):
+        return False
+
+    # Ensure Explorer's wallpaper layer is initialized
+    result = ULONG_PTR(0)
+    user32.SendMessageTimeoutW(progman, 0x052C, 0x0D, 0x01, SMTO_NORMAL, 1000, ctypes.byref(result))
+    user32.SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, ctypes.byref(result))
+
+    defview_in_progman = user32.FindWindowExW(progman, None, "SHELLDLL_DefView", None)
+    if defview_in_progman and user32.IsWindow(defview_in_progman):
+        # Windows 11 24H2 / 26H2 Raised Desktop path
+        parent_hwnd = int(progman)
+        insert_after = wintypes.HWND(int(defview_in_progman))
+        use_layered = True
+    else:
+        # Classic Windows 10 / Win11 23H2 path
+        workerw = find_wallpaper_workerw(spawn=False)
+        if not workerw or not user32.IsWindow(workerw):
+            return False
+        parent_hwnd = int(workerw)
+        insert_after = HWND_TOP
+        use_layered = False
+
+    # Configure child + click-through + no-activate styles before reparenting
+    style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
+    new_style = (
+        (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU))
+        | WS_CHILD
+        | WS_VISIBLE
+        | WS_CLIPSIBLINGS
+        | WS_CLIPCHILDREN
+    )
+    if new_style != style:
+        user32.SetWindowLongPtrW(hwnd, GWL_STYLE, new_style)
+
+    ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    target_ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
+    if use_layered:
+        target_ex |= WS_EX_LAYERED
+    new_ex_style = (ex_style & ~WS_EX_APPWINDOW) | target_ex
+    if new_ex_style != ex_style:
+        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style)
+
+    if use_layered:
+        user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+
+    if int(user32.GetParent(hwnd) or 0) != parent_hwnd:
+        user32.SetParent(hwnd, parent_hwnd)
+
+    p_rect = wintypes.RECT()
+    if user32.GetWindowRect(parent_hwnd, ctypes.byref(p_rect)):
+        origin_x, origin_y = int(p_rect.left), int(p_rect.top)
+    else:
+        origin_x, origin_y = 0, 0
+
+    l, t, r, b = phys_rect
+    rel_x = int(l - origin_x)
+    rel_y = int(t - origin_y)
+    width = max(1, int(r - l))
+    height = max(1, int(b - t))
+
+    user32.SetWindowPos(
+        hwnd,
+        insert_after,
+        rel_x,
+        rel_y,
+        width,
+        height,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+    )
+    return True
+
+
+def detach_window_from_wallpaper_layer(hwnd: int):
+    """Safely detach a wallpaper window from WorkerW before hiding/destroying it."""
+    if not hwnd or not user32.IsWindow(hwnd):
+        return
+    try:
+        user32.ShowWindow(hwnd, 0)  # SW_HIDE
+        if user32.GetParent(hwnd):
+            user32.SetParent(hwnd, None)
+    except Exception:
+        pass
+
+
+def refresh_desktop_wallpaper_surface():
+    """Ask WorkerW / Progman to repaint after removing a live wallpaper surface."""
+    try:
+        workerw = find_wallpaper_workerw(spawn=False)
+        if workerw and user32.IsWindow(workerw):
+            user32.InvalidateRect(workerw, None, True)
+            user32.UpdateWindow(workerw)
+        progman = user32.FindWindowW("Progman", None)
+        if progman and user32.IsWindow(progman):
+            user32.InvalidateRect(progman, None, True)
+    except Exception:
+        pass
+
+
+def get_system_wallpaper_path() -> str:
+    """Return the current Windows static wallpaper path via SPI_GETDESKWALLPAPER."""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        if user32.SystemParametersInfoW(SPI_GETDESKWALLPAPER, len(buf), buf, 0):
+            return buf.value.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def set_system_wallpaper_path(image_path: str) -> bool:
+    """Fallback single-path Windows static wallpaper setter."""
+    if not image_path:
+        return False
+    try:
+        return bool(
+            user32.SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                ctypes.c_wchar_p(str(image_path)),
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            )
+        )
+    except Exception:
+        return False
+
+
+def is_monitor_occluded(
+    mon_rect: tuple[int, int, int, int],
+    own_hwnds: set[int] | None = None,
+    check_maximized: bool = True,
+    check_fullscreen: bool = True,
+) -> bool:
+    """Return True if a visible real app window covers `mon_rect` (fullscreen or maximized).
+
+    Walks top-to-bottom Z-order and stops at the desktop shell barrier so Win+D immediately
+    un-occludes all monitors.
+    """
+    if not check_maximized and not check_fullscreen:
+        return False
+
+    ml, mt, mr, mb = mon_rect
+    mon_w = mr - ml
+    mon_h = mb - mt
+    if mon_w <= 0 or mon_h <= 0:
+        return False
+
+    skip = own_hwnds or set()
+    host_hwnd, defview_hwnd, listview_hwnd = find_desktop_shell_host()
+    desktop_barrier = {h for h in (host_hwnd, defview_hwnd, listview_hwnd) if h}
+    mon_area = float(mon_w * mon_h)
+    found = False
+
+    def _enum_cb(hwnd, _lparam):
+        nonlocal found
+        if not hwnd:
+            return True
+        if hwnd in desktop_barrier:
+            return False
+        if hwnd in skip or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+
+        cls = get_window_class(hwnd)
+        if not cls or cls in _IGNORED_FULLSCREEN_CLASSES:
+            return True
+
+        ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        if (ex & WS_EX_TOOLWINDOW) and not (ex & WS_EX_APPWINDOW):
+            return True
+        if (ex & WS_EX_NOACTIVATE) or (ex & WS_EX_TRANSPARENT):
+            return True
+
+        if ex & WS_EX_LAYERED:
+            cr = wintypes.COLORREF(0)
+            alpha = wintypes.BYTE(255)
+            lwa_flags = wintypes.DWORD(0)
+            if user32.GetLayeredWindowAttributes(hwnd, ctypes.byref(cr), ctypes.byref(alpha), ctypes.byref(lwa_flags)):
+                if (lwa_flags.value & LWA_ALPHA) and alpha.value < 120:
+                    return True
+
+        cloaked = ctypes.c_int(0)
+        hr = dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        if hr == 0 and cloaked.value != 0:
+            return True
+
+        rc = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            return True
+
+        w_rect = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+
+        # 1. Fullscreen check: covers entire physical monitor
+        if check_fullscreen and is_rect_covering_monitor(w_rect, mon_rect, tolerance=4):
+            found = True
+            return False
+
+        # 2. Maximized check: zoomed real frame window overlapping >= 75% of this monitor
+        if check_maximized and user32.IsZoomed(hwnd):
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            if (style & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) != 0 and user32.GetWindowTextLengthW(hwnd) > 0:
+                ix = max(0, min(w_rect[2], mr) - max(w_rect[0], ml))
+                iy = max(0, min(w_rect[3], mb) - max(w_rect[1], mt))
+                if (ix * iy) / mon_area >= 0.72:
+                    found = True
+                    return False
+
+        return True
+
+    cb = WNDENUMPROC(_enum_cb)
+    user32.EnumWindows(cb, 0)
+    return found
+

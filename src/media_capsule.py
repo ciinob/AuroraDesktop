@@ -862,6 +862,13 @@ class AuroraMediaCapsule(AuroraBaseWindow):
             self._muted = muted
             self.update()
 
+    def invalidate_volume_endpoint(self):
+        """Release cached IAudioEndpointVolume so next read binds to the new default device."""
+        if self._vol_ctrl is not None:
+            self._vol_ctrl.close()
+        if self.isVisible() and (self._expanded or self._animating_expand):
+            self._refresh_system_volume()
+
     def expand_island(self):
         if self._expanded and not self._animating_expand and self.size().width() == self.EXPANDED_W:
             return

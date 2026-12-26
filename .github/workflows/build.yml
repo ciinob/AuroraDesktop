@@ -38,9 +38,9 @@ jobs:
           cmake --build build/native --config Release
           Copy-Item -Force build/native/out/Release/AuroraTaskbarTAP.dll assets/AuroraTaskbarTAP.dll
 
-      - name: Build one-file exe
+      - name: Build portable onedir bundle
         run: |
-          python -m PyInstaller --noconfirm --onefile --windowed --name AuroraDesktop `
+          python -m PyInstaller --noconfirm --onedir --contents-directory _internal --windowed --name AuroraDesktop `
             --distpath dist --workpath build/pyi --specpath build/pyi `
             --icon "$PWD/assets/aurora.ico" --add-data "$PWD/assets;assets" `
             --paths src `
@@ -51,12 +51,8 @@ jobs:
             --exclude-module PySide6.QtQml `
             --exclude-module PySide6.QtQuick `
             --exclude-module PySide6.QtPdf `
-            --exclude-module PySide6.QtMultimedia `
-            --exclude-module PySide6.QtNetwork `
             --exclude-module PySide6.QtSvg `
             --exclude-module PySide6.QtSvgWidgets `
-            --exclude-module PySide6.QtOpenGL `
-            --exclude-module PySide6.QtOpenGLWidgets `
             --exclude-module PySide6.QtSql `
             --exclude-module PySide6.QtDBus `
             --exclude-module PySide6.QtTest `
@@ -67,11 +63,12 @@ jobs:
             --exclude-module tkinter --exclude-module unittest `
             src/main.py
 
-      - name: Compute SHA256 checksum
+      - name: Package zip and compute SHA256 checksum
         shell: pwsh
         run: |
-          $hash = (Get-FileHash dist/AuroraDesktop.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  AuroraDesktop.exe" | Out-File -Encoding utf8NoBOM dist/SHA256SUMS.txt
+          Compress-Archive -Path dist/AuroraDesktop/* -DestinationPath dist/AuroraDesktop-win64-portable.zip -Force
+          $hash = (Get-FileHash dist/AuroraDesktop-win64-portable.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  AuroraDesktop-win64-portable.zip" | Out-File -Encoding utf8NoBOM dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
@@ -101,7 +98,7 @@ jobs:
         with:
           name: AuroraDesktop-${{ github.sha }}
           path: |
-            dist/AuroraDesktop.exe
+            dist/AuroraDesktop-win64-portable.zip
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -111,5 +108,5 @@ jobs:
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
           files: |
-            dist/AuroraDesktop.exe
+            dist/AuroraDesktop-win64-portable.zip
             dist/SHA256SUMS.txt

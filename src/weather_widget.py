@@ -588,9 +588,14 @@ class CityPickerDialog(QDialog):
         def _worker():
             try:
                 rows = search_cities(q)
-                self._searchDone.emit(rows, "")
+                err = ""
             except Exception as e:
-                self._searchDone.emit([], str(e))
+                rows = []
+                err = str(e)
+            try:
+                self._searchDone.emit(rows, err)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 

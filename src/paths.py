@@ -3,13 +3,16 @@ import sys
 from pathlib import Path
 
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "2.0.0"
 
 
 def get_bundle_dir() -> Path:
-    """Directory containing bundled read-only assets (supports PyInstaller _MEIPASS)."""
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        return Path(sys._MEIPASS)
+    """Directory containing bundled read-only assets (supports PyInstaller onedir & onefile)."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
 
 
@@ -55,8 +58,10 @@ def get_data_root() -> Path:
 BUNDLE_DIR = get_bundle_dir()
 DATA_ROOT = get_data_root()
 GROUPS_DIR = DATA_ROOT / "Groups"
+WALLPAPERS_DIR = DATA_ROOT / "Wallpapers"
 CACHE_DIR = DATA_ROOT / "cache" / "icons"
 CUSTOM_ICONS_DIR = DATA_ROOT / "cache" / "custom_icons"
+WALLPAPER_THUMB_DIR = DATA_ROOT / "cache" / "wallpaper_thumbs"
 CONFIG_PATH = DATA_ROOT / "config.json"
 ASSETS_DIR = BUNDLE_DIR / "assets"
 FONTS_DIR = ASSETS_DIR / "fonts"

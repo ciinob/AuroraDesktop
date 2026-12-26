@@ -4,7 +4,7 @@
 
 # Aurora Desktop
 
-**A Windows 11 desktop aesthetics suite: frosted-glass organizer · Dynamic Island media capsule · liquid-glass weather · taskbar mouse battery · dual-engine search · artistic clock · transparent taskbar**
+**A Windows 11 desktop aesthetics & hardware control suite: frosted-glass organizer · local live wallpapers & GPU shaders · ambient audio visualizer · native volume mixer · Logitech / Sony / ASUS TX hardware hubs · Dynamic Island media · dual-engine search · artistic clock · multi-monitor transparent taskbar**
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white)](https://www.microsoft.com/windows)
 [![Release](https://img.shields.io/github/v/release/ciinob/AuroraDesktop?color=2dd4bf&label=Release)](https://github.com/ciinob/AuroraDesktop/releases)
@@ -12,7 +12,7 @@
 
 **[中文文档](README.md)** | English | **[Changelog](CHANGELOG.md)**
 
-Single-file, portable, auto-starts with Windows, ultra-low background RAM. Double-click `AuroraDesktop.exe` and your desktop is instantly reborn.
+Portable, zero-installer, auto-starts with Windows, ultra-low background RAM. Unzip and launch `AuroraDesktop.exe` to transform both your desktop aesthetics and peripheral workflow.
 
 </div>
 
@@ -20,9 +20,13 @@ Single-file, portable, auto-starts with Windows, ultra-low background RAM. Doubl
 
 ## ✨ What is it
 
-Aurora Desktop is a desktop enhancement suite crafted for dark wallpapers: it sweeps your cluttered desktop icons into **frosted-glass capsule cards**, launches any app or disk file in milliseconds with **Spotlight + native NTFS MFT search**, anchors a **Dynamic Island media capsule**, **Apple liquid-glass weather card**, **haute-couture artistic clock**, and **taskbar wireless mouse battery badge**, and gives you a **truly transparent taskbar** that lets the wallpaper shine through.
+Aurora Desktop is an all-in-one desktop enhancement suite crafted for dark wallpapers and power Windows 11 setups:
 
-No bloated framework, no heavyweight background service — one exe running quietly at **~12 MB working set / ~76 MB private memory** when idle.
+- **Desktop Aesthetics & Productivity**: Sweep cluttered desktop icons into **frosted-glass capsule cards** and **live Folder Portals**; launch any app or disk file in milliseconds via **App Spotlight + native NTFS MFT search**; anchor a **Dynamic Island media capsule**, **Apple liquid-glass weather card**, **8 haute-couture clocks**, and a **multi-monitor transparent taskbar**.
+- **Live Wallpapers & Audio**: Includes a **multi-monitor local wallpaper engine** (static images, hardware-accelerated video loops, and seamless **GPU GLSL 330 live shader scenes**), a **WASAPI ambient audio spectrum HUD**, and a **native EarTrumpet-grade per-app volume mixer**.
+- **Driverless Peripheral & Hardware Hubs**: Pure Win32 `ctypes` hardware control for **Logitech HID++ 2.0 mice**, **Sony INZONE headsets**, and **ASUS TX / TUF gaming laptops** — complete with taskbar status badges and Acrylic quick flyouts, without bloated vendor suites.
+
+No Electron bloat, no background memory leaks — running quietly at **~12 MB working set / ~76 MB private memory** when idle.
 
 ## 📸 Screenshots
 
@@ -32,7 +36,7 @@ No bloated framework, no heavyweight background service — one exe running quie
 
 ![Full view: AI / Dev / Play / Tools capsules on the wallpaper](docs/images/capsule-full.jpg)
 
-## 🚀 Six Core Powers
+## 🚀 Core Powers
 
 ### 🔍 Dual-Engine Instant Search (App Spotlight + Native NTFS File Search)
 From anywhere, **double-tap `Ctrl`** (or press `Alt + S`) for App Spotlight, or press **`Alt + F`** for Full-Disk File Search (toggle between the two right from the header pill):
@@ -59,20 +63,29 @@ From anywhere, **double-tap `Ctrl`** (or press `Alt + S`) for App Spotlight, or 
 - Desktop icons are auto-grouped into frosted-glass cards (**AI / Dev / Play / Tools / Documents**) with auto roll-up and multi-monitor safe bounds clamping
 - **🧲 Smart Guides & Magnetic Snap Preview**: dragging any capsule, card, media bar, or clock reveals live edge/center guides, Figma-style equal-spacing callouts, and a glowing snap-target preview (hold `Alt` to temporarily bypass snapping)
 - **📐 Multi-Layout Presets**: switch between built-in **Left Golden / Dual Wings / Zen Minimal** layouts or save/restore unlimited custom desktop layouts
-- **📂 Live Folder Portals**: map `Downloads`, screenshots, or active project folders straight onto your desktop — newest files surface automatically and can be dragged right into chat or browser uploads
-- **✨ One-click Native Desktop Icon Hiding & Dynamic Recycle Bin**: hide cluttered Windows desktop icons non-destructively (auto-restored on exit), with built-in This PC & live empty/full Recycle Bin tiles
+- **📂 Live Folder Portals**: map `Downloads`, screenshots, or active project folders straight onto your desktop — supports **two-way drag-and-drop** (drag files out into chat/browsers, or drop files, folders, web URLs, and images straight into a portal)
+- **✨ One-click Native Desktop Icon Hiding & Dynamic Recycle Bin**: hide cluttered Windows desktop icons non-destructively (auto-restored on exit), with built-in This PC & live empty/full Recycle Bin tiles (drag-to-delete supported)
 - **Live Drop Indicators & Custom Icons**: drag-to-reorder renders a glowing aurora insertion bar; override any item with PNG / ICO / EXE icons refracting adaptive brand-color halos
 - 4 aurora color temperatures × 3 glass opacity levels in the Control Center
 
-### 🎵 Dynamic Island Media Capsule (Windows SMTC)
-- Automatically detects active playback from **NetEase Cloud Music / Apple Music / Spotify / QQ Music / Edge / Chrome / Firefox / Bilibili**, prioritizing dedicated music players
-- **Album-Cover Adaptive Backlight**: samples dominant artwork hues for a dynamic aurora backlight and accent rim, paired with crisp high-contrast typography and a 2px progress hairline
-- **Dynamic Island Expansion**: click the capsule to morph into a full player with a **seekable timeline & timestamps** (or an ambient aurora waveform when timeline data is unavailable), track metadata, and a pure-ctypes Core Audio **system volume slider & mute toggle**
-- **Hover Controls & Source Switching**: reveals Prev / Play-Pause / Next controls on hover; scroll the mouse wheel or right-click to switch between multiple active media sessions
+### 🌌 Multi-Monitor Local Live Wallpapers & Ambient Audio Visualizer
+- **Local Wallpaper Engine (`Wallpapers/`)**: zero network calls, live directory watcher, supporting **static images** (JPG / PNG / WebP / BMP), **hardware-accelerated looping videos** (MP4 / WebM / MOV / MKV, etc.), and **native GPU GLSL 330 live shader scenes (`*.aurorascene`)** with zero loop seams and minimal RAM overhead
+- **Multi-Monitor & Power Discipline**: compatible with Windows 11 26H2 / 24H2 ("Raised Desktop") and classic WorkerW layers; per-monitor wallpaper assignment with mixed-DPI physical coordinate accuracy, sequential/random slideshows, **per-monitor auto-pause (0% GPU) when occluded by fullscreen/maximized windows**, and audio volume/auto-mute controls
+- **Ambient Audio Spectrum HUD**: pure-`ctypes` WASAPI Loopback capture + pure-Python Radix-2 FFT (`N=512`), uniting **live spectrum bars + wide-tracked EN/ZH/JA weekday banner + crisp date/time**; automatically sleeps on silence with zero repaints and survives `Win + D`
 
-### 🌤 Liquid-Glass Weather Widget & 🖱️ Taskbar Mouse Battery
+### 🔊 Native Multi-App Volume Mixer (EarTrumpet-Grade)
+- Pure-`ctypes` Windows Core Audio (WASAPI / MMDeviceAPI / PolicyConfig / WinRT AudioPolicyConfig) with zero third-party dependencies, running all COM calls on a dedicated STA thread so the UI never stalls
+- Native taskbar speaker icon + Acrylic flyout: **one-click default output switching**, **live VU peak sliders**, **per-app volume & mute**, and **Move App audio routing** to any playback endpoint
+
+### 🎮 Integrated Driverless Peripheral & Hardware Hubs
+All built on pure Win32 `ctypes` protocols with taskbar badges, Acrylic quick flyouts, and full Control Center panels:
+- **🖱️ Logitech HID++ 2.0 Mouse Hub**: direct communication with LIGHTSPEED / Bolt / Unifying receivers and USB/Bluetooth Logitech mice (works standalone or alongside G HUB), featuring live battery readout, multi-stage DPI slider (including HERO 2), 125–8000 Hz report rate control, and wake-restore guard
+- **🎧 Sony INZONE H9 II Headset Hub**: USB HID control channel + exact 48 kHz RBJ peaking biquad APO YAML bridge + Core Audio mic controller — Sound Profiles, 10-band EQ (Standard/Immersive axis), DRC, Spatial Sound, ANC / Ambient (1–20) / Voice Focus, hardware volume, Game/Chat balance, sidetone, and live mic peak test
+- **⚡ ASUS TX / TUF Gaming Hardware Hub**: direct ASUS ATKACPI + NVIDIA NVML/NVAPI64 + Windows PDH telemetry — 2×2 live telemetry matrix & sparklines, 5 performance modes, battery health limit, **persistent CPU Boost with cross-mode lock**, frameless 8-node EC fan curve & GPU TGP/Boost/Temp manual editor
+
+### 🎵 Dynamic Island Media Capsule (Windows SMTC) & 🌤 Liquid-Glass Weather
+- **Dynamic Island Media Capsule**: automatically detects active playback from **NetEase Cloud Music / Apple Music / Spotify / QQ Music / Edge / Chrome / Firefox / Bilibili**, samples dominant album art hues for adaptive aurora backlighting, and expands on click with a **seekable timeline**, system volume slider, hover controls, and scroll-to-switch sources
 - **Apple Liquid-Glass Weather Card**: dual-source China Meteorological Administration + Open-Meteo forecast with live temperature, daily high/low, sunset marker, 6-hour strip, city picker, and offline cache
-- **Windows 11 Taskbar Mouse Battery Badge**: docks cleanly next to the system tray, reading live battery & charging state from **Logitech G HUB** and **Windows Bluetooth PnP**, adapting to light/dark taskbar themes and auto-hiding in fullscreen apps
 
 ### 🕒 Haute-Couture Desktop Clock
 8 hand-tuned typographic styles. Colons and hairlines follow the active aurora theme; ticking is aligned to second/minute boundaries (one repaint per minute when seconds are hidden — zero idle cost):
@@ -96,44 +109,44 @@ Still perfectly legible on bright wallpapers (multi-layer soft halo):
 
 ![Clock styles on light wallpaper](docs/images/clock-styles-light.png)
 
-### 🪟 Dynamic Transparent Taskbar Engine · 🎛️ Redesigned Control Center & Ultra-Low RAM
-A custom C++ native engine (`AuroraTaskbarTAP.dll`, combining XAML `BackgroundFill` with Win32 `ACCENT_ENABLE_TRANSPARENTGRADIENT`) makes the taskbar genuinely disappear on the desktop, while **automatically switching to dark frosted acrylic whenever a window is maximized** for crisp legibility against bright apps. Built-in display-topology cooldown prevents DWM gray-screen hangs on monitor disconnect and rescues stranded widgets back onto the active screen.
+### 🪟 Multi-Monitor Transparent Taskbar Engine · 🎛️ 10-Tab Control Center & Ultra-Low RAM
+A custom C++ native engine (`AuroraTaskbarTAP.dll` v2, combining XAML `BackgroundFill` visual-tree tracking, shared-memory per-monitor config, and Win32 DWM) makes the taskbar genuinely disappear on the desktop, while **automatically switching to dark frosted acrylic per monitor whenever a window is maximized**. Built-in display-topology cooldown prevents DWM gray-screen hangs on monitor disconnect and rescues stranded widgets back onto active screens.
 
-The redesigned **6-tab Aurora Control Center** (General & Performance / Widgets / Groups / Custom Icons / Hotkeys / Appearance & Taskbar) features **2×2 visual Aurora gradient swatch cards**, **segmented pill controls**, and a **live RAM monitor with one-click cleanup**. Closing the Control Center destroys its UI tree and trims the Windows working set (`SetProcessWorkingSetSize` / `EmptyWorkingSet`), keeping idle background memory minimal:
+The expanded **10-tab Aurora Control Center** (General & Performance / Widgets / Wallpapers / Logitech Mouse / Sony Headset / ASUS TX / Groups / Custom Icons / Hotkeys / Appearance & Taskbar) features **2×2 visual Aurora gradient swatch cards**, **segmented pill controls**, and a **live RAM monitor with one-click cleanup**. Closing the Control Center destroys its UI tree and trims the Windows working set, keeping idle background memory minimal:
 
 ![Aurora Control Center: visual theme swatches and segmented controls](docs/images/settings-center.png)
 
 ## 📦 Install
 
-1. Grab `AuroraDesktop.exe` from [**Releases**](https://github.com/ciinob/AuroraDesktop/releases)
-2. Double-click `AuroraDesktop.exe` to open the **Aurora Control Center** (while mounting your desktop capsules, media/weather widgets, clock & transparent taskbar):
+1. Grab `AuroraDesktop-win64-portable.zip` from [**Releases**](https://github.com/ciinob/AuroraDesktop/releases) and extract it to any writable folder (e.g. `D:\AuroraDesktop`)
+2. Double-click `AuroraDesktop.exe` to open the **Aurora Control Center** (while mounting your desktop capsules, live wallpapers, volume mixer, media/weather/hardware widgets, clock & transparent taskbar):
    - **General & Performance**: desktop takeover, silent auto-start, layout presets, **live RAM monitor & one-click memory cleanup**
-   - **Desktop Widgets**: toggle media capsule, weather widget (with city picker), quick memo, taskbar mouse battery & 8 clock styles
-   - **Capsule Groups**: create, rename, switch card/bar/Folder Portal layout, reorder, and delete groups
-   - **Custom Icons**: lazy-loaded customizer with PNG / ICO / EXE icons + live adaptive halo preview
-   - **Global Hotkeys**: interactive shortcut recorder with conflict detection
-   - **Appearance & Taskbar**: 2×2 visual aurora theme cards, segmented glass opacity & taskbar transparency modes
+   - **Desktop Widgets**: toggle media capsule, weather widget, quick memo, volume mixer, peripheral taskbar badges & 8 clock styles
+   - **Wallpapers**: manage static/video/GLSL live wallpapers, per-monitor assignment, slideshows & ambient audio visualizer
+   - **Mouse / Headset / ASUS TX**: driverless control for DPI/polling rate, 10-band EQ/ANC/Spatial Sound, fan curves & CPU Boost
+   - **Groups & Custom Icons**: manage capsule groups, Folder Portals, and PNG / ICO / EXE custom icons
+   - **Hotkeys & Appearance**: interactive shortcut recorder with conflict detection, 2×2 visual theme cards & multi-monitor taskbar modes
 3. Closing the Control Center releases its UI memory and leaves the desktop widgets running quietly in the background; **re-opening the exe, left-clicking the tray icon, clicking the ⚙️ gear button on the top AI bar, or pressing `Alt + ,`** brings the Control Center right back. Right-clicking the tray icon provides grouped **Desktop Widgets**, **Appearance & Taskbar**, and **🧹 Free Background Memory** actions.
 
-> Requirement: Windows 11 (verified on 24H2)
+> Requirement: Windows 11 (verified on 24H2 / 26H2)
 >
-> Portable builds keep `config.json`, `Groups/` and `memo.txt` next to the exe; if installed in a read-only directory (e.g. Program Files), data moves to `%APPDATA%\AuroraDesktop`. Use the tray menu "🔄 Check for updates" to see new releases.
+> Portable builds keep `config.json`, `Groups/`, `Wallpapers/`, and `memo.txt` next to the exe; if placed in a read-only directory (e.g. Program Files), data moves to `%APPDATA%\AuroraDesktop`. Use the tray menu "🔄 Check for updates" to see new releases.
 
 ## 🛠️ Run from Source
 
 ```bash
 pip install -r requirements.txt          # PySide6 / pywin32 / pyinstaller / Pillow / winrt-*
 python src/main.py                       # or scripts\dev_run.bat for debugging
-python -m unittest discover -s tests -v  # run all 31 unit & headless Qt tests
-scripts\rebuild_exe.bat                  # PyInstaller build + hot-swap exe
+python -m unittest discover -s tests -v  # run all 95 unit & headless Qt tests
+scripts\rebuild_exe.bat                  # PyInstaller (onedir) build + hot-swap
 ```
 
 ## 🧱 Tech Stack
 
-- **UI**: Python 3.13 + PySide6 (custom frosted glass, QPainterPath text halos, high-refresh animations, visual theme swatches & segmented controls)
-- **Native layer**: C++ XAML taskbar engine + Win32 API (`FSCTL_ENUM_USN_DATA` MFT indexing, Core Audio volume control, desktop pinning, click-through, global hotkeys, working-set trimming); rebuild the DLL from source via `src/native/CMakeLists.txt`
+- **UI & Graphics**: Python 3.13 + PySide6 (custom frosted glass, `QOpenGLWidget` + GLSL 330 live shader scenes, `QtMultimedia` hardware video, `QPainterPath` text halos, high-refresh animations)
+- **Native System & Hardware Layer**: C++ XAML taskbar engine (`src/native/CMakeLists.txt`) + pure-`ctypes` Win32 APIs (`FSCTL_ENUM_USN_DATA` MFT indexing, Core Audio / WASAPI Loopback / PolicyConfig, Logitech HID++ 2.0, Sony INZONE USB HID & APO, ASUS ATKACPI / NVML / PDH, working-set trimming)
 - **Typography**: Outfit / Cormorant Garamond / Playfair Display / Great Vibes / Ruthligos / STXingkai — all bundled
-- **CI**: GitHub Actions builds the DLL & single-file exe and publishes a Release with `CHANGELOG.md` notes and a SHA256 checksum on every version tag
+- **CI**: GitHub Actions builds the C++ DLL & `onedir` portable zip and publishes a Release with `CHANGELOG.md` notes and a SHA256 checksum on every version tag
 
 ## 📄 License
 

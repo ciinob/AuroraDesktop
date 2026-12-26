@@ -1,14 +1,18 @@
 @echo off
 chcp 65001 >nul
 for %%I in ("%~dp0..") do set "ROOT=%%~fI"
+if "%~1"=="" (set "TARGET_DIR=%ROOT%") else (set "TARGET_DIR=%~1")
+set "PYTHON_BIN=%ROOT%\.venv\Scripts\python.exe"
+if not exist "%PYTHON_BIN%" set "PYTHON_BIN=python"
 cd /d "%ROOT%"
 echo ========================================================
-echo   AuroraDesktop 一键重新打包并热替换脚本
+echo   AuroraDesktop 一键重新打包并热替换脚本 (onedir 模式)
 echo ========================================================
-echo [1/3] 正在编译新版本到临时目录 build\dist ...
-python -m PyInstaller ^
+echo [1/3] 正在编译新版本到临时目录 build\dist\AuroraDesktop ...
+"%PYTHON_BIN%" -m PyInstaller ^
     --noconfirm ^
-    --onefile ^
+    --onedir ^
+    --contents-directory "_internal" ^
     --windowed ^
     --name "AuroraDesktop" ^
     --distpath "%ROOT%\build\dist" ^
@@ -27,12 +31,8 @@ python -m PyInstaller ^
     --exclude-module "PySide6.QtQml" ^
     --exclude-module "PySide6.QtQuick" ^
     --exclude-module "PySide6.QtPdf" ^
-    --exclude-module "PySide6.QtMultimedia" ^
-    --exclude-module "PySide6.QtNetwork" ^
     --exclude-module "PySide6.QtSvg" ^
     --exclude-module "PySide6.QtSvgWidgets" ^
-    --exclude-module "PySide6.QtOpenGL" ^
-    --exclude-module "PySide6.QtOpenGLWidgets" ^
     --exclude-module "PySide6.QtSql" ^
     --exclude-module "PySide6.QtDBus" ^
     --exclude-module "PySide6.QtTest" ^
@@ -52,13 +52,23 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [2/3] 正在关闭旧版进程、更新 AuroraDesktop.exe 并清理构建缓存 ...
-taskkill /F /IM AuroraDesktop.exe /T >nul 2>&1
+echo [2/3] 正在关闭旧版进程、同步 AuroraDesktop.exe 与 _internal 到 %TARGET_DIR% ...
+taskkill /F /IM AuroraDesktop.exe >nul 2>&1
 timeout /t 1 /nobreak >nul
-copy /Y "%ROOT%\build\dist\AuroraDesktop.exe" "%ROOT%\AuroraDesktop.exe" >nul
+if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
+copy /Y "%ROOT%\build\dist\AuroraDesktop\AuroraDesktop.exe" "%TARGET_DIR%\AuroraDesktop.exe" >nul
+if errorlevel 1 (
+    echo [错误] 复制 AuroraDesktop.exe 失败！
+    pause
+    exit /b 1
+)
+robocopy "%ROOT%\build\dist\AuroraDesktop\_internal" "%TARGET_DIR%\_internal" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 (
+    echo [警告] 部分运行库文件被系统占用跳过，继续启动最新版...
+)
 rmdir /S /Q "%ROOT%\build" >nul 2>&1
 
 echo [3/3] 正在启动最新版 AuroraDesktop.exe ...
-start "" "%ROOT%\AuroraDesktop.exe"
+start "" /D "%TARGET_DIR%" "%TARGET_DIR%\AuroraDesktop.exe"
 echo [完成] 热更新成功！
 timeout /t 2 >nul

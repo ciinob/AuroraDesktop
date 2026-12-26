@@ -97,6 +97,15 @@ class AuroraMemoCard(AuroraBaseWindow):
         except Exception:
             pass
 
+    def flush_save(self):
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self._save_memo()
+
+    def closeEvent(self, event):
+        self.flush_save()
+        super().closeEvent(event)
+
     def desired_stack_height(self) -> int:
         return self._target_anim_h
 

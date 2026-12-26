@@ -1,7 +1,14 @@
 import ctypes
 import time
+import weakref
 from PySide6.QtCore import QEasingCurve, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
+
+try:
+    from shiboken6 import isValid as _qt_is_valid
+except Exception:
+    def _qt_is_valid(_obj) -> bool:
+        return True
 
 winmm = ctypes.windll.winmm
 
@@ -50,7 +57,20 @@ class _HighRefreshTicker(QObject):
     def _tick(self):
         now = time.perf_counter()
         for anim in list(self._active):
-            anim._step(now)
+            if not _qt_is_valid(anim):
+                self.unregister(anim)
+                continue
+            try:
+                anim._step(now)
+            except RuntimeError:
+                self.unregister(anim)
+
+    def shutdown(self):
+        self._active.clear()
+        self._timer.stop()
+        if self._period_active:
+            winmm.timeEndPeriod(1)
+            self._period_active = False
 
 
 _GLOBAL_TICKER: _HighRefreshTicker | None = None
@@ -61,6 +81,19 @@ def _get_ticker() -> _HighRefreshTicker:
     if _GLOBAL_TICKER is None:
         _GLOBAL_TICKER = _HighRefreshTicker()
     return _GLOBAL_TICKER
+
+
+def shutdown_global_ticker():
+    global _GLOBAL_TICKER
+    if _GLOBAL_TICKER is not None:
+        _GLOBAL_TICKER.shutdown()
+
+
+def _unregister_weak(ref: weakref.ReferenceType):
+    anim = ref()
+    if anim is not None and _GLOBAL_TICKER is not None:
+        anim._running = False
+        _GLOBAL_TICKER.unregister(anim)
 
 
 class HighRefreshAnimation(QObject):
@@ -76,6 +109,8 @@ class HighRefreshAnimation(QObject):
         self._start_time = 0.0
         self._running = False
         self._easing = QEasingCurve(QEasingCurve.OutQuart)
+        ref = weakref.ref(self)
+        self.destroyed.connect(lambda _obj=None, r=ref: _unregister_weak(r))
 
     def setDuration(self, ms: int):
         self._duration_sec = max(0.016, ms / 1000.0)

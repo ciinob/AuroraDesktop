@@ -1,11 +1,15 @@
 import ctypes
 from ctypes import wintypes
+from datetime import datetime
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from urllib.parse import unquote, urlparse
 import uuid
 from pathlib import Path
 import win32com.client
@@ -31,6 +35,7 @@ from PySide6.QtGui import (
     QDrag,
     QFont,
     QFontMetrics,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -79,6 +84,29 @@ shell32.ShellExecuteW.argtypes = [
 shell32.ShellExecuteW.restype = wintypes.HINSTANCE
 shell32.SHEmptyRecycleBinW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.DWORD]
 shell32.SHEmptyRecycleBinW.restype = ctypes.c_long
+
+FO_DELETE = 3
+FOF_SILENT = 0x0004
+FOF_NOCONFIRMATION = 0x0010
+FOF_ALLOWUNDO = 0x0040
+FOF_NOERRORUI = 0x0400
+
+
+class SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", wintypes.WORD),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
+
+
+shell32.SHFileOperationW.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
+shell32.SHFileOperationW.restype = ctypes.c_int
 
 AURORA_MIME_TYPE = "application/x-aurora-shortcut-item"
 SHELL_IDLIST_MIME = 'application/x-qt-windows-mime;value="Shell IDList Array"'
@@ -630,6 +658,150 @@ def import_item_into_group_folder(src_path: Path, dest_folder: Path) -> Path | N
         return lnk_path
 
 
+def _unique_dest_path(dest_folder: Path, name: str) -> Path:
+    """Return a non-colliding child path inside `dest_folder` by appending `(2)`, `(3)` when needed."""
+    candidate = dest_folder / name
+    if not candidate.exists():
+        return candidate
+    p = Path(name)
+    stem = p.stem if p.suffix else name
+    suffix = p.suffix
+    n = 2
+    while True:
+        alt_name = f"{stem} ({n}){suffix}" if suffix else f"{name} ({n})"
+        alt = dest_folder / alt_name
+        if not alt.exists():
+            return alt
+        n += 1
+
+
+def _is_self_or_ancestor(src: Path, dest_folder: Path) -> bool:
+    """Return True if `src` is already directly in `dest_folder` or is `dest_folder` / an ancestor of it."""
+    try:
+        src_res = src.resolve()
+        dest_res = dest_folder.resolve()
+    except OSError:
+        src_res = Path(os.path.abspath(str(src)))
+        dest_res = Path(os.path.abspath(str(dest_folder)))
+    if src_res == dest_res or src_res.parent == dest_res:
+        return True
+    try:
+        return src.is_dir() and dest_res.is_relative_to(src_res)
+    except OSError:
+        return False
+
+
+def resolve_portal_drop_action(
+    src_paths: list[Path],
+    dest_folder: Path,
+    modifiers: Qt.KeyboardModifiers,
+    is_internal_aurora: bool = False,
+) -> Qt.DropAction:
+    """Choose Move vs Copy for local files dropped onto a Folder Portal matching Windows Explorer semantics."""
+    if modifiers & Qt.ControlModifier:
+        return Qt.CopyAction
+    if modifiers & Qt.ShiftModifier:
+        return Qt.MoveAction
+    if is_internal_aurora:
+        return Qt.CopyAction
+    if not src_paths:
+        return Qt.CopyAction
+    dest_drive = os.path.splitdrive(os.path.abspath(str(dest_folder)))[0].lower()
+    if dest_drive and all(
+        os.path.splitdrive(os.path.abspath(str(p)))[0].lower() == dest_drive for p in src_paths
+    ):
+        return Qt.MoveAction
+    return Qt.CopyAction
+
+
+def save_web_url_shortcut(url_str: str, dest_folder: Path, title_hint: str = "") -> Path | None:
+    """Save a dropped http(s) web link as a standard Windows `.url` InternetShortcut."""
+    url_clean = (url_str or "").strip()
+    if not url_clean.lower().startswith(("http://", "https://")):
+        return None
+    dest_folder.mkdir(parents=True, exist_ok=True)
+
+    raw_title = (title_hint or "").splitlines()[0].strip() if title_hint else ""
+    if raw_title and raw_title != url_clean and not raw_title.lower().startswith(("http://", "https://")):
+        base_name = raw_title
+    else:
+        parsed = urlparse(url_clean)
+        host = (parsed.netloc or "").split(":")[0]
+        if host.lower().startswith("www."):
+            host = host[4:]
+        seg = unquote(parsed.path.strip("/").split("/")[-1]) if parsed.path.strip("/") else ""
+        base_name = f"{host}_{seg}" if (host and seg) else (host or "网页链接")
+
+    safe_name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", base_name).strip(" .")[:80] or "网页链接"
+    dst = _unique_dest_path(dest_folder, f"{safe_name}.url")
+    dst.write_bytes(f"[InternetShortcut]\r\nURL={url_clean}\r\n".encode("utf-8"))
+    return dst
+
+
+def transfer_items_into_portal_folder(
+    src_paths: list[Path],
+    dest_folder: Path,
+    move: bool = False,
+) -> tuple[int, int, list[str]]:
+    """Copy or move real files and directories into a Folder Portal target directory."""
+    dest_folder.mkdir(parents=True, exist_ok=True)
+    succeeded = 0
+    skipped = 0
+    errors: list[str] = []
+
+    for src in src_paths:
+        if not src.exists() or _is_self_or_ancestor(src, dest_folder):
+            skipped += 1
+            continue
+        dst = _unique_dest_path(dest_folder, src.name)
+        try:
+            if move:
+                shutil.move(str(src), str(dst))
+            elif src.is_dir():
+                shutil.copytree(str(src), str(dst))
+            else:
+                shutil.copy2(str(src), str(dst))
+            succeeded += 1
+        except OSError as exc:
+            errors.append(f"{src.name}: {exc}")
+    return succeeded, skipped, errors
+
+
+def save_dropped_image_into_portal(image: QImage, dest_folder: Path) -> Path | None:
+    """Save raw dropped QImage bitmap data (e.g. from browser/clipboard drag) as a PNG in `dest_folder`."""
+    if image is None or image.isNull():
+        return None
+    dest_folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dst = _unique_dest_path(dest_folder, f"拖入图片_{stamp}.png")
+    return dst if image.save(str(dst), "PNG") else None
+
+
+def prompt_copy_items_to_portal(parent: QWidget, dest_folder: Path) -> bool:
+    files, _ = QFileDialog.getOpenFileNames(
+        parent,
+        "选择要复制到映射目录的文件",
+        str(Path.home() / "Desktop"),
+        "所有文件 (*.*)",
+    )
+    if not files:
+        return False
+    succeeded, _, _ = transfer_items_into_portal_folder([Path(f) for f in files], dest_folder, move=False)
+    return succeeded > 0
+
+
+def prompt_copy_directory_to_portal(parent: QWidget, dest_folder: Path) -> bool:
+    chosen_dir = QFileDialog.getExistingDirectory(
+        parent,
+        "选择要复制到映射目录的文件夹",
+        str(Path.home() / "Desktop"),
+    )
+    if not chosen_dir:
+        return False
+    succeeded, _, _ = transfer_items_into_portal_folder([Path(chosen_dir)], dest_folder, move=False)
+    return succeeded > 0
+
+
 def safe_remove_shortcut(item_path: Path):
     if not item_path.exists():
         return
@@ -642,6 +814,44 @@ def safe_remove_shortcut(item_path: Path):
         else:
             dest.unlink()
     shutil.move(str(item_path), str(dest))
+
+
+def move_to_recycle_bin(item_path: Path) -> tuple[bool, str]:
+    """Safely send a real file or folder to the Windows Recycle Bin via SHFileOperationW."""
+    if not item_path.exists():
+        return False, "文件不存在"
+    abs_path = os.path.abspath(str(item_path))
+    # pFrom must be double-null-terminated (`create_unicode_buffer(s + "\0")` adds second `\0`)
+    pfrom_buf = ctypes.create_unicode_buffer(abs_path + "\0")
+    op = SHFILEOPSTRUCTW(
+        hwnd=None,
+        wFunc=FO_DELETE,
+        pFrom=ctypes.cast(pfrom_buf, wintypes.LPCWSTR),
+        pTo=None,
+        fFlags=FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        fAnyOperationsAborted=False,
+        hNameMappings=None,
+        lpszProgressTitle=None,
+    )
+    res = int(shell32.SHFileOperationW(ctypes.byref(op)))
+    if res == 0 and not op.fAnyOperationsAborted and not item_path.exists():
+        return True, ""
+    if res != 0:
+        return False, f"错误码 {res}"
+    return False, "操作被取消或文件被占用"
+
+
+def move_paths_to_recycle_bin(paths: list[Path]) -> tuple[int, list[str]]:
+    """Send multiple files/folders to the Windows Recycle Bin, returning (deleted_count, errors)."""
+    deleted = 0
+    errors: list[str] = []
+    for p in paths:
+        ok, err = move_to_recycle_bin(p)
+        if ok:
+            deleted += 1
+        elif err:
+            errors.append(f"{p.name}: {err}")
+    return deleted, errors
 
 
 def prompt_add_items_to_folder(parent: QWidget, dest_folder: Path) -> bool:
@@ -715,6 +925,9 @@ class AuroraIconTile(QWidget):
         self._last_launch_ts = 0.0
         self._ripple_progress = 0.0
         self._ripple_active = False
+        self._recycle_drop_hover = False
+        if self._is_recycle_bin:
+            self.setAcceptDrops(True)
 
         self._anim = HighRefreshAnimation(self)
         self._anim.setDuration(150)
@@ -803,7 +1016,10 @@ class AuroraIconTile(QWidget):
             drag_pm = self.pixmap.scaled(40, 40, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             drag.setPixmap(drag_pm)
             drag.setHotSpot(QPoint(20, 20))
-        drag.exec(Qt.CopyAction if self.is_portal_item else (Qt.MoveAction | Qt.CopyAction))
+        drag.exec(
+            (Qt.CopyAction | Qt.MoveAction) if self.is_portal_item else (Qt.MoveAction | Qt.CopyAction),
+            Qt.CopyAction if self.is_portal_item else Qt.MoveAction,
+        )
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -842,12 +1058,15 @@ class AuroraIconTile(QWidget):
             act_admin = menu.addAction("以管理员身份运行")
         act_loc = menu.addAction("在资源管理器中定位")
         act_copy_path = None
+        act_delete_portal = None
         act_custom = None
         move_actions: dict[QAction, str] = {}
         act_remove = None
 
         if self.is_portal_item:
             act_copy_path = menu.addAction("复制完整文件路径")
+            menu.addSeparator()
+            act_delete_portal = menu.addAction("🗑️ 删除到回收站")
         else:
             menu.addSeparator()
             act_custom = menu.addAction("🖼️ 自定义图标 / 重命名...")
@@ -875,6 +1094,15 @@ class AuroraIconTile(QWidget):
             open_target_location(self.item_path, self.icon_loader)
         elif act_copy_path is not None and chosen == act_copy_path:
             QApplication.clipboard().setText(str(self.item_path))
+        elif act_delete_portal is not None and chosen == act_delete_portal:
+            ok, _ = move_to_recycle_bin(self.item_path)
+            if ok:
+                if hasattr(parent_card, "reload_items"):
+                    parent_card.reload_items()
+                if hasattr(parent_card, "show_portal_status"):
+                    parent_card.show_portal_status("🗑️ 已移至回收站")
+            elif hasattr(parent_card, "show_portal_status"):
+                parent_card.show_portal_status("⚠️ 删除失败（文件被占用）")
         elif act_custom is not None and chosen == act_custom:
             self.customizeRequested.emit(self.item_path)
         elif chosen in move_actions:
@@ -883,6 +1111,112 @@ class AuroraIconTile(QWidget):
             safe_remove_shortcut(self.item_path)
             if hasattr(parent_card, "reload_items"):
                 parent_card.reload_items()
+
+    def _recycle_drop_paths(self, md: QMimeData) -> tuple[bool, list[Path]]:
+        """Return (is_aurora_shortcut, paths) eligible to drop onto the Recycle Bin tile."""
+        if not self._is_recycle_bin:
+            return False, []
+        try:
+            self_res = self.item_path.resolve()
+        except OSError:
+            self_res = self.item_path
+        if md.hasFormat(AURORA_MIME_TYPE):
+            raw = bytes(md.data(AURORA_MIME_TYPE)).decode("utf-8", errors="ignore")
+            if "|" in raw:
+                _, src_path_str = raw.split("|", 1)
+                src_path = Path(src_path_str)
+                try:
+                    if src_path.exists() and src_path.resolve() != self_res:
+                        return True, [src_path]
+                except OSError:
+                    pass
+            return True, []
+        local_paths: list[Path] = []
+        if md.hasUrls():
+            for url in md.urls():
+                local_str = url.toLocalFile()
+                if local_str:
+                    p = Path(local_str)
+                    try:
+                        if p.exists() and p.resolve() != self_res:
+                            local_paths.append(p)
+                    except OSError:
+                        pass
+        return False, local_paths
+
+    def dragEnterEvent(self, event):
+        if self._is_recycle_bin:
+            _, paths = self._recycle_drop_paths(event.mimeData())
+            if paths:
+                self._recycle_drop_hover = True
+                self.update()
+                if event.possibleActions() & Qt.MoveAction:
+                    event.setDropAction(Qt.MoveAction)
+                    event.accept()
+                else:
+                    event.acceptProposedAction()
+                return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if self._is_recycle_bin:
+            _, paths = self._recycle_drop_paths(event.mimeData())
+            if paths:
+                if not self._recycle_drop_hover:
+                    self._recycle_drop_hover = True
+                    self.update()
+                if event.possibleActions() & Qt.MoveAction:
+                    event.setDropAction(Qt.MoveAction)
+                    event.accept()
+                else:
+                    event.acceptProposedAction()
+                return
+        super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event):
+        if self._recycle_drop_hover:
+            self._recycle_drop_hover = False
+            self.update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        if self._is_recycle_bin:
+            self._recycle_drop_hover = False
+            self.update()
+            is_aurora, paths = self._recycle_drop_paths(event.mimeData())
+            if not paths:
+                return
+            parent_card = self.window()
+            if is_aurora:
+                for p in paths:
+                    safe_remove_shortcut(p)
+                if event.possibleActions() & Qt.MoveAction:
+                    event.setDropAction(Qt.MoveAction)
+                    event.accept()
+                else:
+                    event.acceptProposedAction()
+                if hasattr(parent_card, "reload_items"):
+                    parent_card.reload_items()
+                if hasattr(parent_card, "show_portal_status"):
+                    parent_card.show_portal_status("🗑️ 已移除图标")
+                return
+
+            deleted, errs = move_paths_to_recycle_bin(paths)
+            if event.possibleActions() & Qt.MoveAction:
+                event.setDropAction(Qt.MoveAction)
+                event.accept()
+            else:
+                event.acceptProposedAction()
+            QTimer.singleShot(120, self.refresh_dynamic_icon)
+            if hasattr(parent_card, "show_portal_status"):
+                if deleted > 0 and errs:
+                    parent_card.show_portal_status(f"🗑️ {deleted} 项 · 失败 {len(errs)}")
+                elif deleted > 0:
+                    parent_card.show_portal_status(f"🗑️ 已移至回收站 ({deleted} 项)")
+                elif errs:
+                    parent_card.show_portal_status("⚠️ 删除失败（文件被占用）")
+            return
+        super().dropEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -895,7 +1229,12 @@ class AuroraIconTile(QWidget):
         c_theme = win.get_theme_colors()[0] if isinstance(win, AuroraBaseWindow) else QColor("#2dd4bf")
 
         # Color-adaptive hover glass aura (blends icon's vibrant color with Aurora theme!)
-        if p > 0.01:
+        if self._recycle_drop_hover:
+            bg_rect = QRectF(2.0, 2.0, w - 4.0, h - 4.0)
+            painter.setBrush(QColor(248, 113, 113, 55))
+            painter.setPen(QPen(QColor(252, 165, 165, 200), 1.4))
+            painter.drawRoundedRect(bg_rect, 10.0, 10.0)
+        elif p > 0.01:
             bg_rect = QRectF(2.0, 2.0, w - 4.0, h - 4.0)
             grad = QLinearGradient(bg_rect.topLeft(), bg_rect.bottomRight())
             ca = QColor(self.accent_color); ca.setAlpha(int(48 * p))
@@ -1185,6 +1524,7 @@ class AICapsuleBar(AuroraBaseWindow):
     deleteCapsuleRequested = Signal(str)
     openSettingsRequested = Signal(str, object)
     spotlightRequested = Signal()
+    _portalDropDone = Signal(int, int, str, list)
 
     CARD_WIDTH = 368
     CARD_HEIGHT = 66
@@ -1392,12 +1732,17 @@ class AICapsuleBar(AuroraBaseWindow):
                     return
 
         imported_any = False
+        title_hint = (md.text() or "").strip() if md.hasText() else ""
         for url in md.urls():
             local_str = url.toLocalFile()
             if local_str:
                 local = Path(local_str)
                 if local.exists():
                     import_item_into_group_folder(local, self.folder_path)
+                    imported_any = True
+            else:
+                raw_url = url.toString().strip()
+                if save_web_url_shortcut(raw_url, self.folder_path, title_hint):
                     imported_any = True
         if not imported_any:
             import_shell_idlist_drop(md, self.folder_path)
@@ -1510,6 +1855,7 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
     deleteCapsuleRequested = Signal(str)
     openSettingsRequested = Signal(str, object)
     spotlightRequested = Signal()
+    _portalDropDone = Signal(int, int, str, list)
 
     CARD_WIDTH = 368
     HEADER_HEIGHT = 38
@@ -1567,11 +1913,20 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
         self._pin_rect = QRectF(self.CARD_WIDTH - 34, 9, 20, 20)
         self._hover_pin = False
         self._drop_insert_idx: int | None = None
+        self._portal_drop_active = False
+        self._portal_drop_label = ""
+        self._portal_status_text = ""
 
         self.setFixedWidth(self.CARD_WIDTH)
         self.setMinimumHeight(self.HEADER_HEIGHT)
         self.setMaximumHeight(2000)
-        self.setAcceptDrops(not self.is_portal)
+        self.setAcceptDrops(True)
+
+        self._portal_status_timer = QTimer(self)
+        self._portal_status_timer.setSingleShot(True)
+        self._portal_status_timer.setInterval(2400)
+        self._portal_status_timer.timeout.connect(self._clear_portal_status)
+        self._portalDropDone.connect(self._on_portal_drop_done)
 
         self._grid_container = QWidget(self)
         self._grid_container.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -1648,8 +2003,17 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
         sz = self._grid_container.size()
         if sz.width() <= 0 or sz.height() <= 0:
             return
-        if self._grid_snapshot is None or self._grid_snapshot.size() != sz:
-            pm = QPixmap(sz)
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        phys_w = max(1, int(round(sz.width() * dpr)))
+        phys_h = max(1, int(round(sz.height() * dpr)))
+        if (
+            self._grid_snapshot is None
+            or self._grid_snapshot.width() != phys_w
+            or self._grid_snapshot.height() != phys_h
+            or abs(self._grid_snapshot.devicePixelRatio() - dpr) > 0.01
+        ):
+            pm = QPixmap(phys_w, phys_h)
+            pm.setDevicePixelRatio(dpr)
             pm.fill(Qt.transparent)
             # Render ONLY children onto 100% transparent RGBA buffer (never DrawWindowBackground which flashes white!)
             for child in self._grid_container.findChildren(AuroraIconTile):
@@ -1790,7 +2154,12 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
         act_add_dir = None
         sys_actions: dict[QAction, str] = {}
         act_refresh_portal = None
+        act_portal_add_files = None
+        act_portal_add_dir = None
         if self.is_portal:
+            act_portal_add_files = menu.addAction("📥 复制文件到此映射目录...")
+            act_portal_add_dir = menu.addAction("📁 复制文件夹到此映射目录...")
+            menu.addSeparator()
             act_folder = menu.addAction(f"📂 打开映射源目录 ({self.folder_path.name})")
             act_refresh_portal = menu.addAction("🔄 立即刷新目录文件")
         else:
@@ -1816,6 +2185,12 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
                 self.collapse_card(force=True)
             else:
                 self.expand_card()
+        elif act_portal_add_files is not None and chosen == act_portal_add_files:
+            if prompt_copy_items_to_portal(self, self.folder_path):
+                self.reload_items()
+        elif act_portal_add_dir is not None and chosen == act_portal_add_dir:
+            if prompt_copy_directory_to_portal(self, self.folder_path):
+                self.reload_items()
         elif act_add is not None and chosen == act_add:
             if prompt_add_items_to_folder(self, self.folder_path):
                 self.reload_items()
@@ -1834,6 +2209,76 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
         elif chosen == act_hide:
             self.contextActionTriggered.emit("toggle_visibility")
 
+    def _clear_portal_status(self):
+        self._portal_status_text = ""
+        self.update()
+
+    def show_portal_status(self, text: str, duration_ms: int = 2400):
+        self._portal_status_text = text
+        if text:
+            self._portal_status_timer.start(duration_ms)
+        self.update()
+
+    def _on_portal_drop_done(self, succeeded: int, skipped: int, verb: str, errors: list):
+        self.reload_items()
+        if succeeded > 0 and errors:
+            msg = f"✓ {succeeded} 项 · 失败 {len(errors)}"
+        elif succeeded > 0:
+            msg = f"✓ 已{verb} {succeeded} 项"
+        elif errors:
+            msg = f"⚠️ 失败 {len(errors)} 项"
+        elif skipped > 0:
+            msg = "已在当前目录中"
+        else:
+            msg = ""
+        self.show_portal_status(msg)
+
+    @staticmethod
+    def _extract_drop_payload(
+        md: QMimeData,
+    ) -> tuple[list[Path], list[str], bool, bool, bool]:
+        """Parse dropped MIME data into (local_paths, web_urls, is_internal, has_image, has_shell)."""
+        local_paths: list[Path] = []
+        web_urls: list[str] = []
+        if md.hasUrls():
+            for url in md.urls():
+                local_str = url.toLocalFile()
+                if local_str:
+                    local_paths.append(Path(local_str))
+                else:
+                    s = url.toString().strip()
+                    if s.lower().startswith(("http://", "https://")):
+                        web_urls.append(s)
+        is_internal = md.hasFormat(AURORA_MIME_TYPE)
+        has_image = bool(md.hasImage())
+        has_shell = has_shell_idlist_mime(md)
+        return local_paths, web_urls, is_internal, has_image, has_shell
+
+    def _update_portal_drag_preview(self, event) -> Qt.DropAction:
+        md = event.mimeData()
+        local_paths, web_urls, is_internal, has_image, has_shell = self._extract_drop_payload(md)
+        if local_paths:
+            action = resolve_portal_drop_action(
+                local_paths, self.folder_path, event.keyboardModifiers(), is_internal
+            )
+            if action == Qt.MoveAction:
+                self._portal_drop_label = "📦 松开移入目录 (按住 Ctrl 复制)"
+            else:
+                hint = "" if is_internal else " (按住 Shift 移动)"
+                self._portal_drop_label = f"📋 松开复制到目录{hint}"
+            return action
+        if web_urls:
+            self._portal_drop_label = "🔗 松开保存网页快捷方式"
+            return Qt.CopyAction
+        if has_image:
+            self._portal_drop_label = "🖼️ 松开保存图片到目录"
+            return Qt.CopyAction
+        if has_shell:
+            self._portal_drop_label = "🖥️ 松开创建系统图标快捷方式"
+            return Qt.CopyAction
+        self._portal_drop_label = ""
+        return Qt.IgnoreAction
+
     def _calc_drop_index(self, pos: QPointF) -> int:
         step_x = self.TILE_W + self.GRID_SPACING_X
         step_y = self.TILE_H + self.GRID_SPACING_Y
@@ -1843,6 +2288,15 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
 
     def dragEnterEvent(self, event):
         md = event.mimeData()
+        if self.is_portal:
+            action = self._update_portal_drag_preview(event)
+            if action != Qt.IgnoreAction:
+                self.expand_card()
+                self._portal_drop_active = True
+                self.update()
+                event.setDropAction(action)
+                event.accept()
+            return
         if md.hasFormat(AURORA_MIME_TYPE) or md.hasUrls() or has_shell_idlist_mime(md):
             self.expand_card()
             self._drop_insert_idx = self._calc_drop_index(event.position())
@@ -1851,6 +2305,16 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
 
     def dragMoveEvent(self, event):
         md = event.mimeData()
+        if self.is_portal:
+            prev_label = self._portal_drop_label
+            action = self._update_portal_drag_preview(event)
+            if action != Qt.IgnoreAction:
+                self._portal_drop_active = True
+                if self._portal_drop_label != prev_label:
+                    self.update()
+                event.setDropAction(action)
+                event.accept()
+            return
         if md.hasFormat(AURORA_MIME_TYPE) or md.hasUrls() or has_shell_idlist_mime(md):
             idx = self._calc_drop_index(event.position())
             if idx != self._drop_insert_idx:
@@ -1859,15 +2323,106 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
             event.acceptProposedAction()
 
     def dragLeaveEvent(self, event):
+        changed = False
         if self._drop_insert_idx is not None:
             self._drop_insert_idx = None
+            changed = True
+        if self._portal_drop_active or self._portal_drop_label:
+            self._portal_drop_active = False
+            self._portal_drop_label = ""
+            changed = True
+        if changed:
             self.update()
         super().dragLeaveEvent(event)
+
+    def _handle_portal_drop(self, event):
+        md = event.mimeData()
+        local_paths, web_urls, is_internal, has_image, has_shell = self._extract_drop_payload(md)
+        title_hint = (md.text() or "").strip() if md.hasText() else ""
+        dropped_img = QImage()
+        if has_image and not local_paths and not web_urls:
+            img_data = md.imageData()
+            if isinstance(img_data, QImage):
+                dropped_img = img_data
+
+        if local_paths:
+            action = resolve_portal_drop_action(
+                local_paths, self.folder_path, event.keyboardModifiers(), is_internal
+            )
+            move_mode = (action == Qt.MoveAction)
+            verb = "移入" if move_mode else "复制"
+            event.setDropAction(action)
+            event.accept()
+            self._portal_status_text = f"正在{verb} {len(local_paths)} 项..."
+            self.update()
+            target_dir = self.folder_path
+
+            def _worker():
+                ok, skipped, errs = transfer_items_into_portal_folder(
+                    local_paths, target_dir, move=move_mode
+                )
+                for u in web_urls:
+                    if save_web_url_shortcut(u, target_dir, title_hint):
+                        ok += 1
+                try:
+                    self._portalDropDone.emit(ok, skipped, verb, errs)
+                except RuntimeError:
+                    pass
+
+            threading.Thread(target=_worker, name="AuroraPortalDrop", daemon=True).start()
+            return
+
+        if web_urls:
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+            ok = 0
+            errs: list[str] = []
+            for u in web_urls:
+                try:
+                    if save_web_url_shortcut(u, self.folder_path, title_hint):
+                        ok += 1
+                except OSError as exc:
+                    errs.append(str(exc))
+            self._on_portal_drop_done(ok, 0, "保存", errs)
+            return
+
+        if not dropped_img.isNull():
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+            self._portal_status_text = "正在保存图片..."
+            self.update()
+            target_dir = self.folder_path
+
+            def _img_worker():
+                errs: list[str] = []
+                ok = 0
+                try:
+                    if save_dropped_image_into_portal(dropped_img, target_dir):
+                        ok = 1
+                except OSError as exc:
+                    errs.append(str(exc))
+                try:
+                    self._portalDropDone.emit(ok, 0, "保存", errs)
+                except RuntimeError:
+                    pass
+
+            threading.Thread(target=_img_worker, name="AuroraPortalImgDrop", daemon=True).start()
+            return
+
+        if has_shell and import_shell_idlist_drop(md, self.folder_path):
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+            self._on_portal_drop_done(1, 0, "创建", [])
 
     def dropEvent(self, event):
         pos = event.position()
         self._drop_insert_idx = None
+        self._portal_drop_active = False
+        self._portal_drop_label = ""
         self.update()
+        if self.is_portal:
+            self._handle_portal_drop(event)
+            return
         md = event.mimeData()
         if md.hasFormat(AURORA_MIME_TYPE):
             raw = bytes(md.data(AURORA_MIME_TYPE)).decode("utf-8", errors="ignore")
@@ -1889,12 +2444,17 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
                     return
 
         imported_any = False
+        title_hint = (md.text() or "").strip() if md.hasText() else ""
         for url in md.urls():
             local_str = url.toLocalFile()
             if local_str:
                 local = Path(local_str)
                 if local.exists():
                     import_item_into_group_folder(local, self.folder_path)
+                    imported_any = True
+            else:
+                raw_url = url.toString().strip()
+                if save_web_url_shortcut(raw_url, self.folder_path, title_hint):
                     imported_any = True
         if not imported_any:
             import_shell_idlist_drop(md, self.folder_path)
@@ -1935,12 +2495,15 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
         painter.setPen(QColor(255, 255, 255, title_alpha))
         painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, self.title)
 
-        # 3. Instant hover full-name reveal OR item count pill on right
-        if self._hovered_item_label and self._expanded:
+        # 3. Transient portal status, instant hover full-name reveal, OR item count pill on right
+        right_label = self._portal_status_text or (
+            self._hovered_item_label if self._expanded else ""
+        )
+        if right_label:
             hov_font = make_apple_font(11, QFont.Medium, 0.0)
             painter.setFont(hov_font)
             fm = QFontMetrics(hov_font)
-            hov_text = fm.elidedText(self._hovered_item_label, Qt.ElideRight, 138)
+            hov_text = fm.elidedText(right_label, Qt.ElideRight, 138)
             hov_rect = QRectF(self.width() - 180.0, 0.0, 140.0, float(self.HEADER_HEIGHT))
             painter.setPen(QColor(0, 0, 0, 110))
             painter.drawText(hov_rect.translated(0, 1.0), Qt.AlignRight | Qt.AlignVCenter, hov_text)
@@ -2024,3 +2587,37 @@ class CollapsibleAuroraCard(AuroraBaseWindow):
                 painter.setPen(Qt.NoPen)
                 painter.drawEllipse(QPointF(ix, y1), 2.5, 2.5)
                 painter.drawEllipse(QPointF(ix, y2), 2.5, 2.5)
+
+        # 7. Glowing Aurora drop-zone overlay when dragging files/folders/links into a Folder Portal
+        if self.is_portal and self._portal_drop_active and cur_h > self.HEADER_HEIGHT + 8:
+            dz_rect = QRectF(
+                9.0,
+                float(self.HEADER_HEIGHT + 6),
+                self.width() - 18.0,
+                float(cur_h - self.HEADER_HEIGHT - 14),
+            )
+            dz_fill = QColor(c1)
+            dz_fill.setAlpha(26)
+            painter.setBrush(dz_fill)
+            dz_pen_col = QColor(c1).lighter(120)
+            dz_pen_col.setAlpha(210)
+            painter.setPen(QPen(dz_pen_col, 1.5, Qt.DashLine, Qt.RoundCap))
+            painter.drawRoundedRect(dz_rect, 10.0, 10.0)
+
+            hint_txt = self._portal_drop_label or "📥 松开添加到映射目录"
+            hint_font = make_apple_font(12, QFont.DemiBold, 0.2)
+            painter.setFont(hint_font)
+            fm = QFontMetrics(hint_font)
+            pill_w = min(dz_rect.width() - 20.0, fm.horizontalAdvance(hint_txt) + 28.0)
+            pill_h = 30.0
+            pill_rect = QRectF(
+                dz_rect.center().x() - pill_w / 2.0,
+                dz_rect.center().y() - pill_h / 2.0,
+                pill_w,
+                pill_h,
+            )
+            painter.setBrush(QColor(10, 17, 32, 232))
+            painter.setPen(QPen(dz_pen_col, 1.0))
+            painter.drawRoundedRect(pill_rect, 15.0, 15.0)
+            painter.setPen(QColor(248, 250, 252, 250))
+            painter.drawText(pill_rect, Qt.AlignCenter, fm.elidedText(hint_txt, Qt.ElideRight, int(pill_w - 16)))

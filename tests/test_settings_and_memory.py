@@ -51,6 +51,9 @@ class _FakeTaskbarEngine:
     def _set_max_win_acrylic(self, _v):
         pass
 
+    def _set_per_monitor_max(self, _v):
+        pass
+
     def _set_show_line(self, _v):
         pass
 
@@ -68,6 +71,108 @@ class _FakeUpdateChecker(QObject):
         pass
 
 
+class _FakeThumbs:
+    def get_thumbnail(self, _item):
+        return QPixmap(32, 18)
+
+
+class _FakeWallpaperEngine(QObject):
+    libraryChanged = Signal()
+    thumbnailReady = Signal(str)
+    playbackStateChanged = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.cfg = {
+            "enabled": True,
+            "monitors": {},
+            "fit_mode": "fill",
+            "muted": True,
+            "volume": 35,
+            "pause_on_fullscreen": True,
+            "pause_on_maximized": True,
+            "pause_all_on_fullscreen": False,
+            "mute_on_other_audio": True,
+            "slideshow": {"enabled": False, "interval_min": 15, "mode": "sequential", "scope": "all"},
+        }
+        self.thumbs = _FakeThumbs()
+
+    def get_monitors(self, refresh=True):
+        return [{"key": "\\\\.\\DISPLAY1", "label": "主屏 (2560×1440)", "index": 0, "is_primary": True, "rect": (0, 0, 2560, 1440)}]
+
+    def get_library(self):
+        return []
+
+    def get_monitor_assignment(self, _key):
+        return ""
+
+    def is_manually_paused(self):
+        return False
+
+    def set_enabled(self, v):
+        self.cfg["enabled"] = bool(v)
+
+    def set_fit_mode(self, v):
+        self.cfg["fit_mode"] = v
+
+    def set_muted(self, v):
+        self.cfg["muted"] = bool(v)
+
+    def set_volume(self, v):
+        self.cfg["volume"] = int(v)
+
+    def set_pause_rules(self, **_kw):
+        pass
+
+    def set_slideshow_cfg(self, **_kw):
+        pass
+
+    def set_monitor_wallpaper(self, k, rel):
+        self.cfg["monitors"][k] = rel
+
+    def set_all_monitors_wallpaper(self, rel):
+        pass
+
+    def advance_slideshow(self, _k=None):
+        pass
+
+    def toggle_manual_pause(self):
+        return False
+
+    def rescan_library(self, emit_signal=True):
+        return []
+
+    def resolve_item(self, _rel):
+        return None
+
+
+class _FakeAmbientOverlay:
+    def __init__(self):
+        self.cfg = {
+            "enabled": True,
+            "show_visualizer": True,
+            "show_clock": True,
+            "monitor_key": "",
+            "day_lang": "en",
+            "color_mode": "white",
+            "use_24h": True,
+            "show_seconds": False,
+            "bar_count": 32,
+            "sensitivity": 1.25,
+            "scale": 1.0,
+            "locked": False,
+            "click_through": False,
+            "x": None,
+            "y": None,
+        }
+
+    def apply_config_changes(self, **kw):
+        self.cfg.update(kw)
+
+    def reset_to_monitor_bottom_center(self, save=True):
+        pass
+
+
 class _FakeController(QObject):
     stateChanged = Signal()
 
@@ -81,6 +186,10 @@ class _FakeController(QObject):
         self.show_weather_widget = True
         self.show_memo = False
         self.show_mouse_battery_tray = True
+        self.show_headset_battery_tray = True
+        self.show_tx_taskbar_tray = True
+        self.show_volume_mixer_tray = True
+        self.volume_mixer_icon_style = "horn"
         self.theme_key = "aurora"
         self.opacity_key = "standard"
         self.weather_cfg = {"city": "武汉", "lat": 30.58, "lon": 114.27}
@@ -101,6 +210,8 @@ class _FakeController(QObject):
             "toggle_cards": "Alt+~",
             "toggle_desktop_icons": "Ctrl+1",
             "toggle_memo": "Alt+M",
+            "volume_mixer": "",
+            "tx_control": "",
             "settings": "Alt+,",
         }
         self.hotkey_status = {k: True for k in self.hotkeys_cfg if k != "double_ctrl_spotlight"}
@@ -113,6 +224,8 @@ class _FakeController(QObject):
         self._sample_file.write_text("hi", encoding="utf-8")
         self.icon_loader = ShortcutIconLoader()
         self.clock_widget = _FakeClockWidget()
+        self.wallpaper_engine = _FakeWallpaperEngine()
+        self.ambient_overlay = _FakeAmbientOverlay()
         self.taskbar_engine = _FakeTaskbarEngine()
         self.spotlight = _FakeSpotlight()
         self.weather_widget = None
@@ -156,6 +269,53 @@ class _FakeController(QObject):
 
     def set_glass_opacity(self, key: str):
         self.opacity_key = key
+
+    def set_show_volume_mixer_tray(self, show: bool):
+        self.show_volume_mixer_tray = bool(show)
+
+    def set_volume_mixer_icon_style(self, style: str):
+        self.volume_mixer_icon_style = str(style)
+
+    def toggle_volume_mixer(self, _expanded: bool = False):
+        pass
+
+    def get_mouse_cfg(self):
+        return {"presets": [400, 800, 1600, 3550, 6400], "active_index": 3, "shift_index": 0}
+
+    def update_mouse_cfg(self, _cfg):
+        pass
+
+    def on_mouse_live_metrics(self, _state):
+        pass
+
+    def get_inzone_cfg(self):
+        return {
+            "active_profile": "日常",
+            "profiles": [
+                {"id": "1", "name": "日常", "eq_preset": "CUSTOM", "eq_axis": "STANDARD", "eq_gains": [0, 0, -2, -3, 4, 5, 3, 2, 0, 0], "surround": False, "drc": "OFF"},
+            ],
+        }
+
+    def update_inzone_cfg(self, _cfg):
+        pass
+
+    def on_headset_live_state(self, _state):
+        pass
+
+    def get_tx_cfg(self):
+        return {
+            "current_mode": "performance",
+            "battery_limit": 100,
+            "cpu_boost_mode": 0,
+            "cpu_max_state": 100,
+            "cpu_boost_lock_all_modes": True,
+        }
+
+    def update_tx_cfg(self, _cfg):
+        pass
+
+    def on_tx_live_snapshot(self, _snap):
+        pass
 
     def open_data_root(self):
         pass
@@ -215,14 +375,14 @@ class TestSettingsCenterRedesign(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_all_six_pages_render_and_close_cleans_up(self):
+    def test_all_ten_pages_render_and_close_cleans_up(self):
         with tempfile.TemporaryDirectory() as td:
             ctrl = _FakeController(Path(td))
             win = AuroraSettingsWindow(ctrl)
             try:
-                self.assertEqual(win.stack.count(), 6)
+                self.assertEqual(win.stack.count(), 10)
                 self.assertTrue(win._icons_dirty)
-                for key in ("general", "widgets", "groups", "icons", "hotkeys", "appearance"):
+                for key in ("general", "widgets", "wallpaper", "mouse", "headset", "tx_control", "groups", "icons", "hotkeys", "appearance"):
                     win.navigate_to(key)
                     if key == "icons":
                         self.assertFalse(win._icons_dirty)

@@ -1,5 +1,41 @@
 # 更新日志 / Changelog
 
+## v2.0.0 (2026-12-26)
+
+### ✨ 重大新增功能 / Major New Features
+- **🌌 多屏本地动态壁纸引擎 & 原生 GPU GLSL 实时场景（`Wallpapers/`）**：
+  - 支持静态图片（JPG / PNG / WebP / BMP）、硬件加速循环视频（MP4 / WebM / MOV / MKV 等）以及 **原生 GPU GLSL 330 实时着色器场景（`*.aurorascene`）**——无循环接缝、无视频解码队列开销、低显存/内存占用。
+  - 完整兼容 Windows 11 26H2 / 24H2 ("Raised Desktop") 与传统 WorkerW 层级，支持多显示器独立壁纸分配、混合 DPI 物理坐标精确对齐、顺序/随机轮播与异步缩略图缓存。
+  - 全屏或最大化窗口遮挡时按屏自动暂停（0% GPU 占用），支持全局音量/静音与「其他应用出声自动静音」。
+- **🎵 氛围音频频谱可视化 & 桌面日期时间 HUD**：
+  - 纯 `ctypes` Windows WASAPI Loopback 系统音频采集 + 纯 Python Radix-2 FFT（`N=512`，零第三方依赖），无声时自动跳过 FFT 与重绘、零后台负担。
+  - 顶部实时律动频谱条 + 中部宽字距星期横幅（支持英/中/日三语）+ 底部极简日期时间，支持多种极光配色与自由拖拽定位，兼容 `Win + D` 置底不消失。
+- **🔊 原生多应用音量混音器（内置 EarTrumpet 级体验）**：
+  - 纯 `ctypes` Windows Core Audio（WASAPI / MMDeviceAPI / PolicyConfig / WinRT AudioPolicyConfig），所有 COM 操作隔离在独立 STA 线程中，UI 永不卡顿。
+  - 任务栏原生常驻音量图标 + Acrylic 毛玻璃弹出面板：支持多输出设备一键切换、实时 VU 峰值电平滑块、单应用独立音量/静音，以及 **单应用音频路由（Move App 到指定播放设备）**。
+- **🖱️ 原生罗技 HID++ 2.0 鼠标控制中心 & 任务栏快捷弹窗**：
+  - 纯 Win32 `ctypes` 直接与 LIGHTSPEED / Bolt / Unifying 接收器及 USB/蓝牙罗技鼠标通信，共享读写句柄，**可脱离 G HUB 独立运行，也可与 G HUB 和平共存**。
+  - 支持实时电量读取（Unified Battery / 电压曲线 / 状态）、多档 DPI 可视化滑块读写（含 HERO 2 兼容）、125–8000 Hz 回报率调节、休眠唤醒配置自动恢复守卫，以及任务栏电量徽标 + Acrylic 快捷弹窗。
+- **🎧 原生索尼 INZONE H9 II 耳机控制中心 & 任务栏快捷弹窗**：
+  - 纯 Win32 `ctypes` USB HID 控制通道（VID `0x054C`）+ INZONE APO YAML 精确 48kHz RBJ 双二阶滤波系数计算 + Core Audio 麦克风控制，可独立运行或与 INZONE Hub 共存。
+  - 完整支持音效预设、10 段 EQ（含 Standard / Immersive 轴）、DRC、空间音效、ANC 降噪 / 环境音（1–20 级）/ 人声聚焦、硬件音量、游戏/聊天平衡、侧音与麦克风音量/AGC/实时峰值测试，附带任务栏耳机电量徽标与快捷弹窗。
+- **⚡ 华硕天选（ASUS TX / TUF）硬件性能控制中心 & 任务栏遥测徽标**：
+  - 纯 Win32 `ctypes` 直连 ASUS ATKACPI + NVIDIA NVML/NVAPI64 + Windows PDH，零外部驱动依赖、脱离 Armoury Crate 独立运行。
+  - 提供 2×2 实时硬件遥测矩阵与折线图、5 档性能模式切换、电池健康充电上限、**持久 CPU 睿频（Boost）控制与跨模式锁定**（彻底修复切换模式/唤醒后睿频被重置问题）、无边框 8 节点 EC 风扇曲线与 GPU TGP/Boost/温度墙手动编辑器、硬件信息审计日志，以及任务栏模式/温度徽标与快捷弹窗。
+
+### 🪟 任务栏引擎、桌面交互与打包升级 / Taskbar, Interactions & Packaging
+- **多显示器独立透明任务栏引擎（`AuroraTaskbarTAP.dll` v2）**：
+  - 原生 C++ XAML 任务栏引擎深度重构，新增共享内存配置（`AuroraSharedTaskbarConfig`）与细粒度视觉树追踪，支持多屏幕任务栏独立状态控制与更平滑的无闪烁切换。
+- **文件夹传送门（Folder Portal）与回收站拖放增强**：
+  - 支持直接向文件夹映射胶囊拖入本地文件、文件夹、网页快捷方式与图片（自动防重名、防循环嵌套），支持直接拖入动态回收站瓷贴安全删除至系统回收站。
+- **10 页签极光桌面主控台**：
+  - 全面扩充为「常规与性能 / 桌面组件 / 动态壁纸 / 罗技鼠标 / 索尼耳机 / 天选性能 / 胶囊分组 / 图标自定义 / 全局热键 / 外观与任务栏」10 大模块。
+- **升级便携版分发架构（PyInstaller `onedir`）**：
+  - 打包方式从单文件自解压升级为高速启动的 `onedir` 便携包（`AuroraDesktop-win64-portable.zip`），避免每次启动重复解压临时目录，冷启动更迅捷、内存与杀软兼容性更佳。
+  - 单元测试全面扩充至 **95 项**（覆盖 NTFS 秒搜、动态壁纸/GLSL 场景、WASAPI 频谱、音量混音器、罗技 HID++、索尼 INZONE、华硕天选硬件、Folder Portal 拖放、多屏任务栏与无头 Qt 渲染）。
+
+---
+
 ## v1.3.0 (2026-11-29)
 
 ### ✨ 新增功能 / New Features

@@ -17,6 +17,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 import uuid
 import winreg
 
@@ -24,7 +25,13 @@ from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QWidget
 
+from logitech_hidpp import get_shared_hidpp_manager
 from widgets import MENU_QSS, make_apple_font
+from win32_utils import (
+    get_primary_monitor_rects,
+    is_fullscreen_app_on_primary_monitor,
+    is_window_below_hwnd,
+)
 
 _u32 = ctypes.WinDLL("user32", use_last_error=False)
 _u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
@@ -67,6 +74,9 @@ class MouseBatteryInfo:
     percent: int | None
     charging: bool = False
     source: str = ""
+    dpi: int | None = None
+    report_rate: int | None = None
+    is_logitech_hidpp: bool = False
 
 
 def _is_mouse_name(name_or_key: str) -> bool:
@@ -208,8 +218,36 @@ _DEVPKEY_FRIENDLY_NAME = _DEVPROPKEY.from_str("{A45C254E-DF1C-4EFD-8020-67D146A8
 _DEVPKEY_DEVICE_DESC = _DEVPROPKEY.from_str("{A45C254E-DF1C-4EFD-8020-67D146A850E0}", 2)
 
 
-def _read_bluetooth_mouse_battery() -> MouseBatteryInfo | None:
+_CFGMGR_CONFIGURED = False
+
+
+def _get_cfgmgr32():
+    global _CFGMGR_CONFIGURED
     cfgmgr = getattr(ctypes.windll, "cfgmgr32", None)
+    if cfgmgr is None:
+        return None
+    if not _CFGMGR_CONFIGURED:
+        cfgmgr.CM_Get_Device_ID_List_SizeW.argtypes = [POINTER(wintypes.ULONG), wintypes.LPCWSTR, wintypes.ULONG]
+        cfgmgr.CM_Get_Device_ID_List_SizeW.restype = wintypes.ULONG
+        cfgmgr.CM_Get_Device_ID_ListW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG]
+        cfgmgr.CM_Get_Device_ID_ListW.restype = wintypes.ULONG
+        cfgmgr.CM_Locate_DevNodeW.argtypes = [POINTER(wintypes.DWORD), wintypes.LPCWSTR, wintypes.ULONG]
+        cfgmgr.CM_Locate_DevNodeW.restype = wintypes.ULONG
+        cfgmgr.CM_Get_DevNode_PropertyW.argtypes = [
+            wintypes.DWORD,
+            POINTER(_DEVPROPKEY),
+            POINTER(wintypes.ULONG),
+            ctypes.c_void_p,
+            POINTER(wintypes.ULONG),
+            wintypes.ULONG,
+        ]
+        cfgmgr.CM_Get_DevNode_PropertyW.restype = wintypes.ULONG
+        _CFGMGR_CONFIGURED = True
+    return cfgmgr
+
+
+def _read_bluetooth_mouse_battery() -> MouseBatteryInfo | None:
+    cfgmgr = _get_cfgmgr32()
     if cfgmgr is None:
         return None
     try:
@@ -264,8 +302,42 @@ def _read_bluetooth_mouse_battery() -> MouseBatteryInfo | None:
     return None
 
 
+_HIDPP_BAT_CACHE: tuple[float, MouseBatteryInfo] | None = None
+_HIDPP_BAT_CACHE_TTL_SEC = 7200.0
+
+
+def _read_logitech_hidpp_battery() -> MouseBatteryInfo | None:
+    global _HIDPP_BAT_CACHE
+    try:
+        st = get_shared_hidpp_manager().read_state(force_rescan=False)
+        if st.connected and st.battery_percent is not None:
+            info = MouseBatteryInfo(
+                name=st.name or "Logitech Mouse",
+                percent=max(0, min(100, int(st.battery_percent))),
+                charging=bool(st.charging),
+                source="HID++ 2.0",
+                dpi=st.current_dpi,
+                report_rate=st.current_report_rate,
+                is_logitech_hidpp=True,
+            )
+            _HIDPP_BAT_CACHE = (time.monotonic(), info)
+            return info
+    except Exception:
+        pass
+    # If mouse temporarily entered wireless sleep, retain last native HID++ reading
+    if _HIDPP_BAT_CACHE is not None:
+        ts, cached = _HIDPP_BAT_CACHE
+        if (time.monotonic() - ts) <= _HIDPP_BAT_CACHE_TTL_SEC:
+            return cached
+        _HIDPP_BAT_CACHE = None
+    return None
+
+
 def read_mouse_battery() -> MouseBatteryInfo:
-    """Read live mouse battery percentage from Windows Bluetooth PnP or Logitech G HUB."""
+    """Read live mouse battery: native Logitech HID++ 2.0 first, then Bluetooth PnP, then G HUB."""
+    hidpp = _read_logitech_hidpp_battery()
+    if hidpp is not None:
+        return hidpp
     bt = _read_bluetooth_mouse_battery()
     if bt is not None:
         return bt
@@ -288,19 +360,27 @@ def is_windows_light_taskbar() -> bool:
         return False
 
 
-def _get_taskbar_and_notify_rects() -> tuple[QRect | None, QRect | None, bool]:
-    """Return (tray_rect_logical, notify_rect_logical, tray_visible)."""
+def _get_taskbar_and_notify_rects() -> tuple[QRect | None, QRect | None, bool, int]:
+    """Return (tray_rect_logical, notify_rect_logical, tray_visible, tray_hwnd)."""
     screen = QGuiApplication.primaryScreen()
     dpr = max(1.0, float(screen.devicePixelRatio())) if screen else 1.0
 
     tray = _u32.FindWindowW("Shell_TrayWnd", None)
     if not tray or not _u32.IsWindow(tray):
-        return None, None, True
+        return None, None, True, 0
 
     tray_vis = bool(_u32.IsWindowVisible(tray))
     r_tray = wintypes.RECT()
     tray_rect = None
     if _u32.GetWindowRect(tray, byref(r_tray)) and (r_tray.right > r_tray.left):
+        if (r_tray.right - r_tray.left) <= 4 or (r_tray.bottom - r_tray.top) <= 4:
+            tray_vis = False
+        else:
+            mon_rects = get_primary_monitor_rects()
+            if mon_rects is not None:
+                ml, mt, mr, mb = mon_rects[0]
+                if r_tray.top >= mb - 4 or r_tray.bottom <= mt + 4 or r_tray.left >= mr - 4 or r_tray.right <= ml + 4:
+                    tray_vis = False
         tray_rect = QRect(
             int(round(r_tray.left / dpr)),
             int(round(r_tray.top / dpr)),
@@ -319,53 +399,31 @@ def _get_taskbar_and_notify_rects() -> tuple[QRect | None, QRect | None, bool]:
                 int(round((r_not.right - r_not.left) / dpr)),
                 int(round((r_not.bottom - r_not.top) / dpr)),
             )
-    return tray_rect, notify_rect, tray_vis
+    return tray_rect, notify_rect, tray_vis, int(tray)
 
 
-def _is_foreground_fullscreen() -> bool:
-    """Return True if a non-shell foreground window covers the entire primary monitor."""
-    try:
-        fg = _u32.GetForegroundWindow()
-        if not fg or not _u32.IsWindow(fg):
-            return False
-        pid = wintypes.DWORD(0)
-        _u32.GetWindowThreadProcessId(fg, byref(pid))
-        if pid.value == os.getpid():
-            return False
-        cls_buf = create_unicode_buffer(64)
-        _u32.GetClassNameW(fg, cls_buf, 64)
-        if cls_buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-            return False
-
-        r = wintypes.RECT()
-        if not _u32.GetWindowRect(fg, byref(r)):
-            return False
-        screen = QGuiApplication.primaryScreen()
-        if screen is None:
-            return False
-        dpr = max(1.0, float(screen.devicePixelRatio()))
-        sg = screen.geometry()
-        sw = int(round(sg.width() * dpr))
-        sh = int(round(sg.height() * dpr))
-        sx = int(round(sg.x() * dpr))
-        sy = int(round(sg.y() * dpr))
-        return r.left <= sx and r.top <= sy and r.right >= (sx + sw) and r.bottom >= (sy + sh)
-    except Exception:
-        return False
+def _is_foreground_fullscreen(own_hwnds: set[int] | None = None) -> bool:
+    """Return True when a fullscreen/borderless game or app covers the primary monitor."""
+    return is_fullscreen_app_on_primary_monitor(own_hwnds)
 
 
 class MouseBatteryTaskbarWidget(QWidget):
     """Native Windows 11-style taskbar mouse battery badge docked left of TrayNotifyWnd."""
 
     hideRequested = Signal()
+    openControlFlyoutRequested = Signal(object)
+    openMouseSettingsRequested = Signal()
+    batteryUpdated = Signal(object)
     _polled = Signal(object)
 
     BADGE_W = 86
     BADGE_H = 30
 
-    def __init__(self, is_dark_taskbar_provider=None, parent=None):
+    def __init__(self, is_dark_taskbar_provider=None, parent=None, own_hwnds_provider=None, peer_left_provider=None):
         super().__init__(parent)
         self._is_dark_taskbar_provider = is_dark_taskbar_provider or (lambda: False)
+        self._own_hwnds_provider = own_hwnds_provider or (lambda: set())
+        self._peer_left_provider = peer_left_provider or (lambda: None)
         self._closed = False
         self._active = False
         self._polling = False
@@ -387,7 +445,7 @@ class MouseBatteryTaskbarWidget(QWidget):
 
         self._pos_tick_count = 0
         self._pos_timer = QTimer(self)
-        self._pos_timer.setInterval(2500)
+        self._pos_timer.setInterval(500)
         self._pos_timer.timeout.connect(self._sync_position_and_visibility)
 
     def start(self):
@@ -431,17 +489,56 @@ class MouseBatteryTaskbarWidget(QWidget):
 
         threading.Thread(target=_worker, name="AuroraMouseBatteryPoll", daemon=True).start()
 
+    def _format_tooltip(self, info: MouseBatteryInfo) -> str:
+        if info.percent is not None:
+            ch = " · 充电中" if info.charging else ""
+            extras: list[str] = []
+            if info.dpi:
+                extras.append(f"{info.dpi} DPI")
+            if info.report_rate:
+                extras.append(f"{info.report_rate} Hz")
+            ext_str = f" · {' / '.join(extras)}" if extras else ""
+            return f"{info.name} ({info.source})：{info.percent}%{ch}{ext_str}\n左键快捷调参 · 右键菜单"
+        return f"{info.name}：未检测到电量信息\n左键打开鼠标控制 · 右键菜单"
+
+    def update_live_mouse_metrics(
+        self,
+        *,
+        name: str | None = None,
+        percent: int | None = None,
+        charging: bool | None = None,
+        dpi: int | None = None,
+        report_rate: int | None = None,
+    ):
+        """Sync taskbar badge immediately when DPI/rate/battery changes in the mouse panel or flyout."""
+        cur = self._info
+        new_info = MouseBatteryInfo(
+            name=name or cur.name,
+            percent=cur.percent if percent is None else max(0, min(100, int(percent))),
+            charging=cur.charging if charging is None else bool(charging),
+            source="HID++ 2.0" if (percent is not None or dpi is not None or report_rate is not None) else cur.source,
+            dpi=cur.dpi if dpi is None else int(dpi),
+            report_rate=cur.report_rate if report_rate is None else int(report_rate),
+            is_logitech_hidpp=True if (dpi is not None or report_rate is not None) else cur.is_logitech_hidpp,
+        )
+        self._info = new_info
+        self.setToolTip(self._format_tooltip(new_info))
+        self.update()
+
     def _on_polled(self, info: MouseBatteryInfo):
         self._polling = False
         if self._closed:
             return
         self._info = info
-        if info.percent is not None:
-            ch = " · 充电中" if info.charging else ""
-            self.setToolTip(f"{info.name} ({info.source})：{info.percent}%{ch}\n左键刷新 · 右键菜单")
-        else:
-            self.setToolTip(f"{info.name}：未检测到电量信息\n左键刷新 · 右键菜单")
+        self.setToolTip(self._format_tooltip(info))
+        self.batteryUpdated.emit(info)
         self.update()
+
+    def _collect_own_hwnds(self) -> set[int]:
+        own_hwnds = set(self._own_hwnds_provider() or ())
+        if self.testAttribute(Qt.WA_WState_Created):
+            own_hwnds.add(int(self.winId()))
+        return own_hwnds
 
     def _sync_position_and_visibility(self):
         if self._closed or not self._active:
@@ -450,14 +547,15 @@ class MouseBatteryTaskbarWidget(QWidget):
         tick = self._pos_tick_count
         self._pos_tick_count += 1
 
-        if tick % 6 == 0:
+        if tick % 30 == 0:
             new_light = is_windows_light_taskbar() and not bool(self._is_dark_taskbar_provider())
             if new_light != self._light_mode:
                 self._light_mode = new_light
                 self.update()
 
-        tray_rect, notify_rect, tray_vis = _get_taskbar_and_notify_rects()
-        if not tray_vis or _is_foreground_fullscreen():
+        tray_rect, notify_rect, tray_vis, tray_hwnd = _get_taskbar_and_notify_rects()
+        own_hwnds = self._collect_own_hwnds()
+        if not tray_vis or _is_foreground_fullscreen(own_hwnds):
             if self.isVisible():
                 self.hide()
             return
@@ -472,7 +570,10 @@ class MouseBatteryTaskbarWidget(QWidget):
             bar_h = max(36, sg.bottom() - avail.bottom())
             y = sg.bottom() - bar_h + max(0, (bar_h - self.height()) // 2)
 
-        if notify_rect is not None:
+        peer_left = self._peer_left_provider()
+        if isinstance(peer_left, int) and peer_left > 0:
+            x = peer_left - self.width() - 4
+        elif notify_rect is not None:
             x = notify_rect.left() - self.width() - 6
         else:
             x = sg.right() - 320 - self.width()
@@ -486,10 +587,9 @@ class MouseBatteryTaskbarWidget(QWidget):
         if shown_now:
             self.show()
 
-        if moved or shown_now or (tick % 4 == 0):
-            hwnd = int(self.winId())
-            if hwnd:
-                _u32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
+        hwnd = int(self.winId())
+        if hwnd and (moved or shown_now or (tray_hwnd and is_window_below_hwnd(hwnd, tray_hwnd))):
+            _u32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -497,7 +597,8 @@ class MouseBatteryTaskbarWidget(QWidget):
         if hwnd:
             ex = _u32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE)
             _u32.SetWindowLongPtrW(hwnd, _GWL_EXSTYLE, ex | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE)
-            _u32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
+            if not _is_foreground_fullscreen(self._collect_own_hwnds()):
+                _u32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
 
     def nativeEvent(self, eventType, message):
         if eventType == b"windows_generic_MSG" or eventType == "windows_generic_MSG":
@@ -521,6 +622,7 @@ class MouseBatteryTaskbarWidget(QWidget):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.openControlFlyoutRequested.emit(self.frameGeometry())
             self.refresh()
             return
         super().mouseReleaseEvent(event)
@@ -535,12 +637,24 @@ class MouseBatteryTaskbarWidget(QWidget):
             status_txt = f"🖱️ {self._info.name} · 未连接"
         act_status = menu.addAction(status_txt)
         act_status.setEnabled(False)
+        if self._info.dpi or self._info.report_rate:
+            parts = []
+            if self._info.dpi:
+                parts.append(f"{self._info.dpi} DPI")
+            if self._info.report_rate:
+                parts.append(f"{self._info.report_rate} Hz")
+            act_hw = menu.addAction(f"⚡ {' · '.join(parts)} ({self._info.source or 'HID++ 2.0'})")
+            act_hw.setEnabled(False)
         menu.addSeparator()
+        act_open_ctrl = menu.addAction("🎯 打开罗技鼠标控制面板 (DPI / 回报率)...")
         act_refresh = menu.addAction("🔄 立即刷新鼠标电量")
+        menu.addSeparator()
         act_hide = menu.addAction("隐藏任务栏鼠标电量")
 
         chosen = menu.exec(event.globalPos())
-        if chosen == act_refresh:
+        if chosen == act_open_ctrl:
+            self.openMouseSettingsRequested.emit()
+        elif chosen == act_refresh:
             self.refresh()
         elif chosen == act_hide:
             self.hideRequested.emit()

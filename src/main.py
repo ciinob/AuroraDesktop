@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import webbrowser
 import winreg
 from pathlib import Path
@@ -16,19 +17,44 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QS
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from animator import shutdown_global_ticker
+from audio_visualizer import AuroraAmbientOverlayWidget, is_other_app_audio_active, normalize_ambient_cfg
 from battery_widget import MouseBatteryTaskbarWidget
 from clock_widget import AuroraClockWidget
 from everything_search import AuroraFileSearchOverlay
+from headset_control_widget import HeadsetBatteryTaskbarWidget, HeadsetControlFlyout, normalize_inzone_cfg
 from icon_extractor import ShortcutIconLoader, item_rel_key, query_recycle_bin_state
+from logitech_hidpp import LogitechWakeRestoreGuard, shutdown_shared_hidpp_manager
 from media_capsule import AuroraMediaCapsule
 from memo_card import AuroraMemoCard
+from mouse_control_widget import MouseControlFlyout, normalize_mouse_cfg
 from organize_shortcuts import scan_and_organize
-from paths import APP_VERSION, CONFIG_PATH, DATA_ROOT, FONTS_DIR, GROUPS_DIR, ICON_ICO_PATH, ICON_PNG_PATH
+from paths import (
+    APP_VERSION,
+    CONFIG_PATH,
+    DATA_ROOT,
+    FONTS_DIR,
+    GROUPS_DIR,
+    ICON_ICO_PATH,
+    ICON_PNG_PATH,
+    WALLPAPERS_DIR,
+)
 from settings_dialog import AuroraSettingsWindow
 from smart_guides import SmartGuideManager
+from sony_inzone import shutdown_shared_inzone_manager
 from spotlight import AuroraSpotlightOverlay
 from taskbar_engine import TASKBAR_MODES, TaskbarTransparencyEngine, import_existing_ttb_config
+from tx_control_widget import TxControlFlyout, TxPerformanceTaskbarWidget
+from tx_hardware import (
+    CPU_BOOST_QUICK_OPTIONS,
+    TX_MODE_NAMES,
+    get_shared_tx_manager,
+    normalize_tx_cfg,
+    shutdown_shared_tx_manager,
+)
 from updater import UpdateChecker
+from volume_mixer import AuroraVolumeMixerManager, VOLUME_MIXER_ICON_STYLES
+from wallpaper_engine import AuroraWallpaperEngine, normalize_wallpaper_cfg
 from weather_widget import AuroraWeatherWidget
 from widgets import (
     AICapsuleBar,
@@ -56,10 +82,14 @@ from win32_utils import (
     DoubleCtrlWatcher,
     HWND_BROADCAST,
     MOD_NOREPEAT,
+    PBT_APMPOWERSTATUSCHANGE,
+    PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND,
     WM_AURORA_OPEN_PANEL,
     WM_AURORA_SHOW,
     WM_DISPLAYCHANGE,
     WM_HOTKEY,
+    WM_POWERBROADCAST,
     are_system_desktop_icons_visible,
     batch_defer_window_rects,
     format_hotkey_label,
@@ -78,6 +108,8 @@ HOTKEY_ID_SETTINGS = 0xA003
 HOTKEY_ID_DESKTOP_ICONS = 0xA004
 HOTKEY_ID_MEMO = 0xA005
 HOTKEY_ID_FILE_SEARCH = 0xA006
+HOTKEY_ID_VOLUME_MIXER = 0xA007
+HOTKEY_ID_TX_CONTROL = 0xA008
 AUTORUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_APPROVED_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 AUTORUN_KEY_NAME = "AuroraDesktop"
@@ -90,6 +122,8 @@ DEFAULT_HOTKEYS = {
     "toggle_cards": "Alt+~",
     "toggle_desktop_icons": "Alt+.",
     "toggle_memo": "Alt+M",
+    "volume_mixer": "",
+    "tx_control": "",
     "settings": "Alt+,",
 }
 
@@ -115,6 +149,9 @@ class HotkeyReceiver(QWidget):
         on_explorer_restarted,
         on_display_changed=None,
         on_file_search=None,
+        on_volume_mixer=None,
+        on_tx_control=None,
+        on_power_broadcast=None,
     ):
         super().__init__()
         self._on_toggle_vis = on_toggle_vis
@@ -126,6 +163,9 @@ class HotkeyReceiver(QWidget):
         self._on_explorer_restarted = on_explorer_restarted
         self._on_display_changed = on_display_changed
         self._on_file_search = on_file_search
+        self._on_volume_mixer = on_volume_mixer
+        self._on_tx_control = on_tx_control
+        self._on_power_broadcast = on_power_broadcast
         self._registered_ids: set[int] = set()
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)
         self.resize(1, 1)
@@ -138,6 +178,8 @@ class HotkeyReceiver(QWidget):
         desktop_icons_spec: str = "",
         memo_spec: str = "",
         file_search_spec: str = "",
+        volume_mixer_spec: str = "",
+        tx_control_spec: str = "",
     ) -> dict[str, bool]:
         hwnd = int(self.winId())
         for hk_id in list(self._registered_ids):
@@ -152,6 +194,8 @@ class HotkeyReceiver(QWidget):
             ("settings", HOTKEY_ID_SETTINGS, settings_spec),
             ("toggle_desktop_icons", HOTKEY_ID_DESKTOP_ICONS, desktop_icons_spec),
             ("toggle_memo", HOTKEY_ID_MEMO, memo_spec),
+            ("volume_mixer", HOTKEY_ID_VOLUME_MIXER, volume_mixer_spec),
+            ("tx_control", HOTKEY_ID_TX_CONTROL, tx_control_spec),
         ]:
             if not spec or not spec.strip():
                 results[slot] = True
@@ -190,6 +234,14 @@ class HotkeyReceiver(QWidget):
                 if msg.wParam == HOTKEY_ID_MEMO:
                     self._on_toggle_memo()
                     return True, 0
+                if msg.wParam == HOTKEY_ID_VOLUME_MIXER:
+                    if self._on_volume_mixer:
+                        self._on_volume_mixer()
+                    return True, 0
+                if msg.wParam == HOTKEY_ID_TX_CONTROL:
+                    if self._on_tx_control:
+                        self._on_tx_control()
+                    return True, 0
             elif WM_AURORA_OPEN_PANEL and msg.message == WM_AURORA_OPEN_PANEL:
                 self._on_open_settings()
                 return True, 0
@@ -202,6 +254,10 @@ class HotkeyReceiver(QWidget):
             elif msg.message == WM_DISPLAYCHANGE:
                 if self._on_display_changed:
                     self._on_display_changed()
+            elif msg.message == WM_POWERBROADCAST:
+                if msg.wParam in (PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+                    if self._on_power_broadcast:
+                        self._on_power_broadcast()
         return super().nativeEvent(eventType, message)
 
     def cleanup(self):
@@ -215,6 +271,8 @@ class AuroraController(QObject):
     """Flagship Controller: Settings Center, Custom Icons, Configurable Hotkeys, Spotlight, Clock & Taskbar."""
 
     stateChanged = Signal()
+    _mouseWakeRestored = Signal(object)
+    _txActionDone = Signal(dict)
 
     LEFT_MARGIN = 24
     TOP_MARGIN = 24
@@ -253,6 +311,14 @@ class AuroraController(QObject):
             **dict(self.config.get("weather", {})),
         }
         self.show_mouse_battery_tray = bool(self.config.get("show_mouse_battery_tray", True))
+        self.mouse_cfg: dict = normalize_mouse_cfg(self.config.get("logitech_mouse"))
+        self.show_headset_battery_tray = bool(self.config.get("show_headset_battery_tray", True))
+        self.inzone_cfg: dict = normalize_inzone_cfg(self.config.get("sony_inzone"))
+        self.show_tx_taskbar_tray = bool(self.config.get("show_tx_taskbar_tray", True))
+        self.tx_cfg: dict = normalize_tx_cfg(self.config.get("tx_control"))
+        self.show_volume_mixer_tray = bool(self.config.get("show_volume_mixer_tray", True))
+        raw_vm_style = str(self.config.get("volume_mixer_icon_style", "horn"))
+        self.volume_mixer_icon_style = raw_vm_style if raw_vm_style in VOLUME_MIXER_ICON_STYLES else "horn"
         self.item_orders: dict[str, list[str]] = dict(self.config.get("item_orders", {}))
         self.custom_icons: dict[str, str] = {
             k.lower(): v for k, v in dict(self.config.get("custom_icons", {})).items()
@@ -261,13 +327,19 @@ class AuroraController(QObject):
         self.layout_presets: dict[str, dict] = dict(self.config.get("layout_presets", {}))
         self.hotkeys_cfg: dict = {**DEFAULT_HOTKEYS, **dict(self.config.get("hotkeys", {}))}
         self.hotkey_status: dict[str, bool] = {
-            "spotlight": True, "file_search": True, "toggle_cards": True, "settings": True
+            "spotlight": True, "file_search": True, "toggle_cards": True, "volume_mixer": True, "settings": True
         }
         self.windows: list[AuroraBaseWindow] = []
         self.memo_card: AuroraMemoCard | None = None
         self.media_capsule: AuroraMediaCapsule | None = None
         self.weather_widget: AuroraWeatherWidget | None = None
         self.mouse_battery_tray: MouseBatteryTaskbarWidget | None = None
+        self.mouse_flyout: MouseControlFlyout | None = None
+        self.headset_battery_tray: HeadsetBatteryTaskbarWidget | None = None
+        self.headset_flyout: HeadsetControlFlyout | None = None
+        self.tx_taskbar_tray: TxPerformanceTaskbarWidget | None = None
+        self.tx_flyout: TxControlFlyout | None = None
+        self.volume_mixer: AuroraVolumeMixerManager | None = None
         self.spotlight: AuroraSpotlightOverlay | None = None
         self.file_search: AuroraFileSearchOverlay | None = None
         self.settings_win: AuroraSettingsWindow | None = None
@@ -319,6 +391,28 @@ class AuroraController(QObject):
         self.clock_widget.configChanged.connect(self._on_subcomponent_changed)
         self.clock_widget.openSettingsRequested.connect(lambda: self.open_settings("widgets"))
 
+        # 1b. Unified Secondary-Screen Ambient Audio Visualizer + Fuji Date/Time Overlay
+        self.ambient_cfg: dict = normalize_ambient_cfg(self.config.get("ambient_visualizer"))
+        self.ambient_overlay = AuroraAmbientOverlayWidget(
+            ambient_cfg=self.ambient_cfg,
+            theme_provider=self.get_current_theme_colors,
+            snap_manager=self.smart_guides,
+            own_hwnds_provider=self.get_all_hwnds,
+        )
+        self.ambient_overlay.configChanged.connect(self._on_subcomponent_changed)
+        self.ambient_overlay.openSettingsRequested.connect(lambda: self.open_settings("wallpaper"))
+
+        # 1c. Multi-Monitor Local Static & Hardware-Accelerated Video Wallpaper Engine
+        self.wallpaper_cfg: dict = normalize_wallpaper_cfg(self.config.get("wallpaper"))
+        self.wallpaper_engine = AuroraWallpaperEngine(
+            cfg=self.wallpaper_cfg,
+            own_hwnds_provider=self.get_all_hwnds,
+            other_audio_active_provider=is_other_app_audio_active,
+            parent=self,
+        )
+        self.wallpaper_engine.configChanged.connect(self._on_subcomponent_changed)
+        self.wallpaper_engine.playbackStateChanged.connect(self._refresh_tray_labels)
+
         # 2. Native Dual-Core Taskbar Transparency Engine
         if "taskbar" in self.config and isinstance(self.config["taskbar"], dict):
             self.taskbar_cfg = self.config["taskbar"]
@@ -341,6 +435,20 @@ class AuroraController(QObject):
         self._sync_media_capsule(initial=True)
         self._sync_weather_widget(initial=True)
         self._sync_mouse_battery_tray()
+        self._sync_headset_battery_tray()
+        self._sync_tx_taskbar_tray()
+        self._txActionDone.connect(self._on_tx_action_done)
+        self._tx_power_restore_timer = QTimer(self)
+        self._tx_power_restore_timer.setSingleShot(True)
+        self._tx_power_restore_timer.setInterval(1500)
+        self._tx_power_restore_timer.timeout.connect(self._run_tx_startup_restore)
+        QTimer.singleShot(1500, self._run_tx_startup_restore)
+        self._mouseWakeRestored.connect(self._on_mouse_wake_restored_ui)
+        self.logitech_wake_guard = LogitechWakeRestoreGuard(
+            desired_cfg_provider=self.get_mouse_cfg,
+            on_restored=lambda st: self._mouseWakeRestored.emit(st),
+        )
+        self.logitech_wake_guard.start()
         self._apply_initial_positions()
 
         # Global Aurora Spotlight Search Overlay (Apps & Commands)
@@ -385,9 +493,11 @@ class AuroraController(QObject):
         self._display_recovery_timer.setInterval(1600)
         self._display_recovery_timer.timeout.connect(self._on_display_topology_settled)
 
-        self.app.screenAdded.connect(lambda _s: self._on_display_topology_changed())
+        self.app.screenAdded.connect(self._on_screen_added)
         self.app.screenRemoved.connect(lambda _s: self._on_display_topology_changed())
         self.app.primaryScreenChanged.connect(lambda _s: self._on_display_topology_changed())
+        for _scr in QGuiApplication.screens():
+            self._watch_screen_signals(_scr)
 
         self.hotkey_receiver = HotkeyReceiver(
             self.toggle_all_visibility,
@@ -399,6 +509,9 @@ class AuroraController(QObject):
             self._on_explorer_restarted,
             self._on_display_topology_changed,
             on_file_search=self.toggle_file_search,
+            on_volume_mixer=self.toggle_volume_mixer,
+            on_tx_control=self.toggle_tx_flyout,
+            on_power_broadcast=self._on_power_broadcast,
         )
         self.hotkey_status = self.hotkey_receiver.apply_hotkeys(
             self.hotkeys_cfg.get("toggle_cards", ""),
@@ -407,6 +520,8 @@ class AuroraController(QObject):
             self.hotkeys_cfg.get("toggle_desktop_icons", ""),
             self.hotkeys_cfg.get("toggle_memo", ""),
             self.hotkeys_cfg.get("file_search", ""),
+            self.hotkeys_cfg.get("volume_mixer", ""),
+            self.hotkeys_cfg.get("tx_control", ""),
         )
 
         # Periodic light z-order guard + cold-boot shell readiness re-pin + memory hygiene
@@ -424,6 +539,18 @@ class AuroraController(QObject):
 
         self._setup_tray()
 
+        # Native EarTrumpet-style Taskbar Volume Mixer (registered deterministically right after self.tray)
+        self.volume_mixer = AuroraVolumeMixerManager(
+            enabled=self.show_volume_mixer_tray,
+            icon_style=self.volume_mixer_icon_style,
+            theme_provider=self.get_current_theme_colors,
+            is_dark_taskbar_provider=self._is_taskbar_visually_dark,
+            parent=self,
+        )
+        self.volume_mixer.defaultDeviceChanged.connect(self._on_audio_default_device_changed)
+        self.volume_mixer.hideRequested.connect(lambda: self.set_show_volume_mixer_tray(False))
+        self.volume_mixer.openSettingsRequested.connect(lambda: self.open_settings("widgets"))
+
         for w in self.windows:
             w.show()
         if self.memo_card and self.show_memo:
@@ -434,6 +561,11 @@ class AuroraController(QObject):
             self.weather_widget.show()
         if self.clock_cfg.get("enabled", True):
             self.clock_widget.show()
+        if self.ambient_overlay.cfg.get("enabled", True) and (
+            self.ambient_overlay.cfg.get("show_visualizer", True)
+            or self.ambient_overlay.cfg.get("show_clock", True)
+        ):
+            self.ambient_overlay.show()
 
         # Ensure existing autorun entry uses --autostart so Windows boot stays silent
         if self.is_autorun_enabled():
@@ -448,6 +580,14 @@ class AuroraController(QObject):
             QTimer.singleShot(120, lambda: self.open_settings("general"))
 
     def _on_subcomponent_changed(self):
+        if self.volume_mixer is not None:
+            self.volume_mixer.on_theme_changed()
+        if self.mouse_flyout is not None:
+            self.mouse_flyout.update()
+        if self.headset_flyout is not None:
+            self.headset_flyout.update()
+        if self.tx_flyout is not None:
+            self.tx_flyout.update()
         self._refresh_tray_labels()
         self._save_config()
         self.stateChanged.emit()
@@ -729,18 +869,292 @@ class AuroraController(QObject):
     def _is_taskbar_visually_dark(self) -> bool:
         return self.taskbar_engine._effective_mode_key() in ("clear", "acrylic_clear", "aurora_glass")
 
+    def _get_tx_taskbar_left(self) -> int | None:
+        if self.tx_taskbar_tray is not None and self.tx_taskbar_tray.isVisible():
+            return int(self.tx_taskbar_tray.x())
+        return None
+
+    def _get_mouse_or_tx_left(self) -> int | None:
+        if self.mouse_battery_tray is not None and self.mouse_battery_tray.isVisible():
+            return int(self.mouse_battery_tray.x())
+        if self.tx_taskbar_tray is not None and self.tx_taskbar_tray.isVisible():
+            return int(self.tx_taskbar_tray.x())
+        return None
+
     def _sync_mouse_battery_tray(self):
         if self.show_mouse_battery_tray and self.mouse_battery_tray is None:
             self.mouse_battery_tray = MouseBatteryTaskbarWidget(
                 is_dark_taskbar_provider=self._is_taskbar_visually_dark,
                 parent=None,
+                own_hwnds_provider=self.get_all_hwnds,
+                peer_left_provider=self._get_tx_taskbar_left,
             )
             self.mouse_battery_tray.hideRequested.connect(lambda: self.set_show_mouse_battery_tray(False))
+            self.mouse_battery_tray.openControlFlyoutRequested.connect(self.toggle_mouse_flyout)
+            self.mouse_battery_tray.openMouseSettingsRequested.connect(lambda: self.open_settings("mouse"))
+            self.mouse_battery_tray.batteryUpdated.connect(self._on_mouse_battery_polled)
             self.mouse_battery_tray.start()
         elif not self.show_mouse_battery_tray and self.mouse_battery_tray is not None:
+            if self.mouse_flyout is not None and self.mouse_flyout.isVisible():
+                self.mouse_flyout.dismiss()
             self.mouse_battery_tray.shutdown()
             self.mouse_battery_tray.deleteLater()
             self.mouse_battery_tray = None
+
+    def get_mouse_cfg(self) -> dict:
+        return dict(self.mouse_cfg)
+
+    def update_mouse_cfg(self, cfg: dict):
+        self.mouse_cfg = normalize_mouse_cfg(cfg)
+        self._save_config()
+
+    def on_mouse_live_metrics(self, state):
+        if self.mouse_battery_tray is not None and getattr(state, "connected", False):
+            self.mouse_battery_tray.update_live_mouse_metrics(
+                name=state.name,
+                percent=state.battery_percent,
+                charging=state.charging,
+                dpi=state.current_dpi,
+                report_rate=state.current_report_rate,
+            )
+
+    def _on_mouse_battery_polled(self, info):
+        if hasattr(self, "logitech_wake_guard") and self.logitech_wake_guard is not None:
+            if not getattr(info, "is_logitech_hidpp", False):
+                self.logitech_wake_guard.notify_asleep()
+
+    def _on_mouse_wake_restored_ui(self, state):
+        self.on_mouse_live_metrics(state)
+        if self.settings_win is not None and self.settings_win.isVisible() and hasattr(self.settings_win, "mouse_panel"):
+            self.settings_win.mouse_panel._on_state_refreshed(state)
+
+    def toggle_mouse_flyout(self, anchor_rect=None):
+        if self.spotlight is not None and self.spotlight.isVisible():
+            self.spotlight.dismiss()
+        if self.file_search is not None and self.file_search.isVisible():
+            self.file_search.dismiss()
+        if self.volume_mixer is not None and self.volume_mixer.flyout is not None and self.volume_mixer.flyout.isVisible():
+            self.volume_mixer.flyout.dismiss()
+        if self.headset_flyout is not None and self.headset_flyout.isVisible():
+            self.headset_flyout.dismiss()
+        if self.tx_flyout is not None and self.tx_flyout.isVisible():
+            self.tx_flyout.dismiss()
+        if self.mouse_flyout is None:
+            self.mouse_flyout = MouseControlFlyout(
+                mouse_cfg_provider=self.get_mouse_cfg,
+                theme_provider=self.get_current_theme_colors,
+            )
+            self.mouse_flyout.configChanged.connect(self.update_mouse_cfg)
+            self.mouse_flyout.liveMetricsUpdated.connect(self.on_mouse_live_metrics)
+            self.mouse_flyout.openFullSettingsRequested.connect(lambda: self.open_settings("mouse"))
+        self.mouse_flyout.toggle_at_anchor(anchor_rect)
+
+    def _sync_headset_battery_tray(self):
+        if self.show_headset_battery_tray and self.headset_battery_tray is None:
+            self.headset_battery_tray = HeadsetBatteryTaskbarWidget(
+                is_dark_taskbar_provider=self._is_taskbar_visually_dark,
+                own_hwnds_provider=self.get_all_hwnds,
+                peer_left_provider=self._get_mouse_or_tx_left,
+            )
+            self.headset_battery_tray.hideRequested.connect(lambda: self.set_show_headset_battery_tray(False))
+            self.headset_battery_tray.openControlFlyoutRequested.connect(self.toggle_headset_flyout)
+            self.headset_battery_tray.openHeadsetSettingsRequested.connect(lambda: self.open_settings("headset"))
+            self.headset_battery_tray.start()
+        elif not self.show_headset_battery_tray and self.headset_battery_tray is not None:
+            if self.headset_flyout is not None and self.headset_flyout.isVisible():
+                self.headset_flyout.dismiss()
+            self.headset_battery_tray.shutdown()
+            self.headset_battery_tray.deleteLater()
+            self.headset_battery_tray = None
+
+    def set_show_headset_battery_tray(self, show: bool):
+        show = bool(show)
+        if self.show_headset_battery_tray == show:
+            return
+        self.show_headset_battery_tray = show
+        self._sync_headset_battery_tray()
+        if hasattr(self, "act_headset_bat_tray"):
+            self.act_headset_bat_tray.blockSignals(True)
+            self.act_headset_bat_tray.setChecked(self.show_headset_battery_tray)
+            self.act_headset_bat_tray.blockSignals(False)
+        if hasattr(self, "act_tx_taskbar_tray"):
+            self.act_tx_taskbar_tray.blockSignals(True)
+            self.act_tx_taskbar_tray.setChecked(self.show_tx_taskbar_tray)
+            self.act_tx_taskbar_tray.blockSignals(False)
+        if hasattr(self, "_tray_tx_mode_actions"):
+            cur_m = self.tx_cfg.get("current_mode", "performance")
+            for k, act in self._tray_tx_mode_actions.items():
+                act.blockSignals(True)
+                act.setChecked(k == cur_m)
+                act.blockSignals(False)
+        if hasattr(self, "_tray_tx_boost_actions"):
+            cur_b = self.tx_cfg.get("cpu_boost_mode", 0)
+            for v, act in self._tray_tx_boost_actions.items():
+                act.blockSignals(True)
+                act.setChecked(v == cur_b)
+                act.blockSignals(False)
+        if hasattr(self, "_tray_tx_bat_actions"):
+            cur_l = self.tx_cfg.get("battery_limit", 100)
+            for v, act in self._tray_tx_bat_actions.items():
+                act.blockSignals(True)
+                act.setChecked(v == cur_l)
+                act.blockSignals(False)
+        self._save_config()
+        self.stateChanged.emit()
+
+    def get_inzone_cfg(self) -> dict:
+        return dict(self.inzone_cfg)
+
+    def update_inzone_cfg(self, cfg: dict):
+        self.inzone_cfg = normalize_inzone_cfg(cfg)
+        self._save_config()
+
+    def on_headset_live_state(self, state):
+        if self.headset_battery_tray is not None and getattr(state, "connected", False):
+            self.headset_battery_tray.update_live_state(state)
+
+    def toggle_headset_flyout(self, anchor_rect=None):
+        if self.spotlight is not None and self.spotlight.isVisible():
+            self.spotlight.dismiss()
+        if self.file_search is not None and self.file_search.isVisible():
+            self.file_search.dismiss()
+        if self.volume_mixer is not None and self.volume_mixer.flyout is not None and self.volume_mixer.flyout.isVisible():
+            self.volume_mixer.flyout.dismiss()
+        if self.mouse_flyout is not None and self.mouse_flyout.isVisible():
+            self.mouse_flyout.dismiss()
+        if self.tx_flyout is not None and self.tx_flyout.isVisible():
+            self.tx_flyout.dismiss()
+        if self.headset_flyout is None:
+            self.headset_flyout = HeadsetControlFlyout(
+                inzone_cfg_provider=self.get_inzone_cfg,
+                theme_provider=self.get_current_theme_colors,
+            )
+            self.headset_flyout.configChanged.connect(self.update_inzone_cfg)
+            self.headset_flyout.liveStateUpdated.connect(self.on_headset_live_state)
+            self.headset_flyout.openFullSettingsRequested.connect(lambda: self.open_settings("headset"))
+        self.headset_flyout.toggle_at_anchor(anchor_rect)
+
+    # =========================================================================
+    # ASUS TX Gaming Hardware Control Integration (with persistent CPU Boost)
+    # =========================================================================
+    def _sync_tx_taskbar_tray(self):
+        if self.show_tx_taskbar_tray and self.tx_taskbar_tray is None:
+            self.tx_taskbar_tray = TxPerformanceTaskbarWidget(
+                tx_cfg_provider=self.get_tx_cfg,
+                is_dark_taskbar_provider=self._is_taskbar_visually_dark,
+                own_hwnds_provider=self.get_all_hwnds,
+                peer_left_provider=None,
+            )
+            self.tx_taskbar_tray.hideRequested.connect(lambda: self.set_show_tx_taskbar_tray(False))
+            self.tx_taskbar_tray.openControlFlyoutRequested.connect(self.toggle_tx_flyout)
+            self.tx_taskbar_tray.openTxSettingsRequested.connect(lambda: self.open_settings("tx_control"))
+            self.tx_taskbar_tray.modeSelected.connect(self._on_tray_tx_mode)
+            self.tx_taskbar_tray.boostSelected.connect(self._on_tray_tx_boost)
+            self.tx_taskbar_tray.batteryLimitSelected.connect(self._on_tray_tx_battery_limit)
+            self.tx_taskbar_tray.start()
+        elif not self.show_tx_taskbar_tray and self.tx_taskbar_tray is not None:
+            if self.tx_flyout is not None and self.tx_flyout.isVisible():
+                self.tx_flyout.dismiss()
+            self.tx_taskbar_tray.shutdown()
+            self.tx_taskbar_tray.deleteLater()
+            self.tx_taskbar_tray = None
+
+    def set_show_tx_taskbar_tray(self, show: bool):
+        show = bool(show)
+        if self.show_tx_taskbar_tray == show:
+            return
+        self.show_tx_taskbar_tray = show
+        self._sync_tx_taskbar_tray()
+        if hasattr(self, "act_tx_taskbar_tray"):
+            self.act_tx_taskbar_tray.blockSignals(True)
+            self.act_tx_taskbar_tray.setChecked(self.show_tx_taskbar_tray)
+            self.act_tx_taskbar_tray.blockSignals(False)
+        self._save_config()
+        self.stateChanged.emit()
+
+    def get_tx_cfg(self) -> dict:
+        return dict(self.tx_cfg)
+
+    def update_tx_cfg(self, cfg: dict):
+        self.tx_cfg = normalize_tx_cfg(cfg)
+        if self.tx_taskbar_tray is not None:
+            self.tx_taskbar_tray.update()
+        self._refresh_tray_labels()
+        self._save_config()
+
+    def on_tx_live_snapshot(self, snap: dict):
+        if self.tx_taskbar_tray is not None:
+            self.tx_taskbar_tray.update_live_snapshot(snap)
+
+    def toggle_tx_flyout(self, anchor_rect=None):
+        if self.spotlight is not None and self.spotlight.isVisible():
+            self.spotlight.dismiss()
+        if self.file_search is not None and self.file_search.isVisible():
+            self.file_search.dismiss()
+        if self.volume_mixer is not None and self.volume_mixer.flyout is not None and self.volume_mixer.flyout.isVisible():
+            self.volume_mixer.flyout.dismiss()
+        if self.mouse_flyout is not None and self.mouse_flyout.isVisible():
+            self.mouse_flyout.dismiss()
+        if self.headset_flyout is not None and self.headset_flyout.isVisible():
+            self.headset_flyout.dismiss()
+        if self.tx_flyout is None:
+            self.tx_flyout = TxControlFlyout(
+                tx_cfg_provider=self.get_tx_cfg,
+                theme_provider=self.get_current_theme_colors,
+            )
+            self.tx_flyout.configChanged.connect(self.update_tx_cfg)
+            self.tx_flyout.liveSnapshotUpdated.connect(self.on_tx_live_snapshot)
+            self.tx_flyout.openFullSettingsRequested.connect(lambda: self.open_settings("tx_control"))
+        self.tx_flyout.toggle_at_anchor(anchor_rect)
+
+    def _on_power_broadcast(self):
+        if hasattr(self, "_tx_power_restore_timer"):
+            self._tx_power_restore_timer.start()
+
+    def _run_tx_startup_restore(self):
+        cfg_copy = dict(self.tx_cfg)
+        def _work():
+            try:
+                get_shared_tx_manager().apply_startup_restore(cfg_copy)
+            except Exception:
+                pass
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_tx_action_done(self, res: dict):
+        if isinstance(res.get("cfg"), dict):
+            self.update_tx_cfg(res["cfg"])
+            if self.settings_win is not None and hasattr(self.settings_win, "tx_panel") and self.settings_win.tx_panel is not None:
+                self.settings_win.tx_panel.sync_external_cfg(self.tx_cfg)
+
+    def _on_tray_tx_mode(self, mode_key: str):
+        cfg_copy = dict(self.tx_cfg)
+        def _work():
+            try:
+                res = get_shared_tx_manager().switch_mode(mode_key, cfg_copy)
+                self._txActionDone.emit(res)
+            except Exception:
+                pass
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_tray_tx_boost(self, boost_mode: int):
+        cfg_copy = dict(self.tx_cfg)
+        def _work():
+            try:
+                res = get_shared_tx_manager().set_cpu_boost(boost_mode, cfg_copy.get("cpu_max_state"), cfg_copy)
+                self._txActionDone.emit(res)
+            except Exception:
+                pass
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_tray_tx_battery_limit(self, limit: int):
+        cfg_copy = dict(self.tx_cfg)
+        def _work():
+            try:
+                res = get_shared_tx_manager().set_battery_limit(limit, cfg_copy)
+                self._txActionDone.emit(res)
+            except Exception:
+                pass
+        threading.Thread(target=_work, daemon=True).start()
 
     def set_show_mouse_battery_tray(self, show: bool):
         show = bool(show)
@@ -752,11 +1166,71 @@ class AuroraController(QObject):
             self.act_mouse_bat_tray.blockSignals(True)
             self.act_mouse_bat_tray.setChecked(self.show_mouse_battery_tray)
             self.act_mouse_bat_tray.blockSignals(False)
+        if hasattr(self, "act_headset_bat_tray"):
+            self.act_headset_bat_tray.blockSignals(True)
+            self.act_headset_bat_tray.setChecked(self.show_headset_battery_tray)
+            self.act_headset_bat_tray.blockSignals(False)
+        if hasattr(self, "act_tx_taskbar_tray"):
+            self.act_tx_taskbar_tray.blockSignals(True)
+            self.act_tx_taskbar_tray.setChecked(self.show_tx_taskbar_tray)
+            self.act_tx_taskbar_tray.blockSignals(False)
+        if hasattr(self, "_tray_tx_mode_actions"):
+            cur_m = self.tx_cfg.get("current_mode", "performance")
+            for k, act in self._tray_tx_mode_actions.items():
+                act.blockSignals(True)
+                act.setChecked(k == cur_m)
+                act.blockSignals(False)
+        if hasattr(self, "_tray_tx_boost_actions"):
+            cur_b = self.tx_cfg.get("cpu_boost_mode", 0)
+            for v, act in self._tray_tx_boost_actions.items():
+                act.blockSignals(True)
+                act.setChecked(v == cur_b)
+                act.blockSignals(False)
+        if hasattr(self, "_tray_tx_bat_actions"):
+            cur_l = self.tx_cfg.get("battery_limit", 100)
+            for v, act in self._tray_tx_bat_actions.items():
+                act.blockSignals(True)
+                act.setChecked(v == cur_l)
+                act.blockSignals(False)
         self._save_config()
         self.stateChanged.emit()
 
     def toggle_mouse_battery_tray(self):
         self.set_show_mouse_battery_tray(not self.show_mouse_battery_tray)
+
+    def set_show_volume_mixer_tray(self, show: bool):
+        show = bool(show)
+        if self.show_volume_mixer_tray == show:
+            return
+        self.show_volume_mixer_tray = show
+        if self.volume_mixer is not None:
+            self.volume_mixer.set_enabled(show)
+        if hasattr(self, "act_volume_mixer_tray"):
+            self.act_volume_mixer_tray.blockSignals(True)
+            self.act_volume_mixer_tray.setChecked(self.show_volume_mixer_tray)
+            self.act_volume_mixer_tray.blockSignals(False)
+        self._save_config()
+        self.stateChanged.emit()
+
+    def set_volume_mixer_icon_style(self, style: str):
+        norm = style if style in VOLUME_MIXER_ICON_STYLES else "horn"
+        if self.volume_mixer_icon_style == norm:
+            return
+        self.volume_mixer_icon_style = norm
+        if self.volume_mixer is not None:
+            self.volume_mixer.set_icon_style(norm)
+        self._save_config()
+        self.stateChanged.emit()
+
+    def toggle_volume_mixer(self, expanded: bool = False):
+        if self.volume_mixer is not None:
+            self.volume_mixer.toggle_flyout(expanded=expanded)
+
+    def _on_audio_default_device_changed(self, _device_id: str):
+        if self.media_capsule is not None:
+            self.media_capsule.invalidate_volume_endpoint()
+        if hasattr(self, "ambient_overlay") and self.ambient_overlay is not None:
+            self.ambient_overlay.on_audio_device_changed()
 
     def _place_widget_default_right(self, w: AuroraBaseWindow, y_offset: int):
         saved_pos = self.config.get("positions", {})
@@ -804,10 +1278,19 @@ class AuroraController(QObject):
             "show_weather_widget": self.show_weather_widget,
             "weather": self.weather_cfg,
             "show_mouse_battery_tray": self.show_mouse_battery_tray,
+            "logitech_mouse": self.mouse_cfg,
+            "show_headset_battery_tray": self.show_headset_battery_tray,
+            "sony_inzone": self.inzone_cfg,
+            "show_tx_taskbar_tray": self.show_tx_taskbar_tray,
+            "tx_control": self.tx_cfg,
+            "show_volume_mixer_tray": self.show_volume_mixer_tray,
+            "volume_mixer_icon_style": self.volume_mixer_icon_style,
             "double_click_hide": self.double_click_hide,
             "hotkeys": self.hotkeys_cfg,
             "custom_icons": self.custom_icons,
             "clock": self.clock_cfg,
+            "ambient_visualizer": self.ambient_overlay.cfg,
+            "wallpaper": self.wallpaper_engine.cfg,
             "taskbar": self.taskbar_cfg,
             "item_orders": self.item_orders,
             "lock_positions": self.lock_positions,
@@ -818,7 +1301,13 @@ class AuroraController(QObject):
         }
         if self.hide_desktop_icons is not None:
             data["hide_desktop_icons"] = self.hide_desktop_icons
-        CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            tmp_path.replace(CONFIG_PATH)
+        except OSError:
+            CONFIG_PATH.write_text(payload, encoding="utf-8")
 
     def _all_stackable_windows(self) -> list[AuroraBaseWindow]:
         wins = list(self.windows)
@@ -834,6 +1323,8 @@ class AuroraController(QObject):
         widgets: list[QWidget] = list(self._all_stackable_windows())
         if hasattr(self, "clock_widget") and self.clock_widget is not None:
             widgets.append(self.clock_widget)
+        if hasattr(self, "ambient_overlay") and self.ambient_overlay is not None:
+            widgets.append(self.ambient_overlay)
         return widgets
 
     def _apply_initial_positions(self):
@@ -843,8 +1334,10 @@ class AuroraController(QObject):
         self.reflow_vertical_stack()
         for w in self._all_stackable_windows():
             if w.group_key in self.dragged_keys and w.group_key in saved_pos:
-                wx, wy = saved_pos[w.group_key]
-                w.move(wx, wy)
+                raw = saved_pos[w.group_key]
+                if isinstance(raw, (list, tuple)) and len(raw) == 2:
+                    w.move(int(raw[0]), int(raw[1]))
+                    self._rescue_widget_onto_visible_screen(w, prefer_top_right=False)
 
     def reset_to_left_golden_layout(self, save: bool = True):
         self.dragged_keys.clear()
@@ -1010,12 +1503,15 @@ class AuroraController(QObject):
     def reflow_vertical_stack(self):
         screen = QGuiApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else None
+        dpr = max(1.0, float(screen.devicePixelRatio())) if screen else 1.0
         start_x = (avail.x() if avail else 0) + self.LEFT_MARGIN
         start_y = (avail.y() if avail else 0) + self.TOP_MARGIN
         max_bottom = (avail.bottom() - 12) if avail else 1380
 
         col_x = start_x
         curr_y = start_y
+        # Collect visible windows for atomic physical-pixel DeferWindowPos;
+        # hidden/unshown windows MUST use Qt's w.move() so QWidget geometry stays synced.
         updates: list[tuple[int, int, int, int, int]] = []
 
         for idx, w in enumerate(self._all_stackable_windows()):
@@ -1023,7 +1519,7 @@ class AuroraController(QObject):
                 if hasattr(w, "desired_stack_height"):
                     dh = w.desired_stack_height()
                     if w.height() != dh:
-                        updates.append((int(w.winId()), w.x(), w.y(), w.width(), dh))
+                        w.resize(w.width(), dh)
                 continue
 
             target_h = w.desired_stack_height() if hasattr(w, "desired_stack_height") else w.height()
@@ -1035,8 +1531,20 @@ class AuroraController(QObject):
                 w is self.media_capsule and (w._expanded or w._animating_expand)
             )
             if not is_media_island_active:
-                if w.x() != col_x or w.y() != curr_y:
-                    updates.append((int(w.winId()), col_x, curr_y, w.width(), w.height()))
+                if not w.isVisible():
+                    if w.x() != col_x or w.y() != curr_y:
+                        w.move(col_x, curr_y)
+                else:
+                    w_screen = w.screen()
+                    same_primary = (screen is None or w_screen is None or w_screen == screen)
+                    tol = 1 if dpr > 1.0 else 0
+                    if abs(w.x() - col_x) > tol or abs(w.y() - curr_y) > tol:
+                        if same_primary:
+                            phys_x = int(round(col_x * dpr))
+                            phys_y = int(round(curr_y * dpr))
+                            updates.append((int(w.winId()), phys_x, phys_y, w.width(), w.height()))
+                        else:
+                            w.move(col_x, curr_y)
 
             extra_gap = 2 if idx == 0 else 0
             curr_y += target_h + self.CARD_GAP + extra_gap
@@ -1051,6 +1559,16 @@ class AuroraController(QObject):
         for w in self._all_stackable_windows():
             w.update()
         self.clock_widget.refresh()
+        if hasattr(self, "ambient_overlay") and self.ambient_overlay is not None:
+            self.ambient_overlay.refresh()
+        if self.volume_mixer is not None:
+            self.volume_mixer.on_theme_changed()
+        if self.mouse_flyout is not None:
+            self.mouse_flyout.update()
+        if self.headset_flyout is not None:
+            self.headset_flyout.update()
+        if self.tx_flyout is not None:
+            self.tx_flyout.update()
         self._refresh_tray_labels()
         self._save_config()
         self.stateChanged.emit()
@@ -1090,6 +1608,8 @@ class AuroraController(QObject):
             self.file_search.release_if_idle()
         if self.spotlight is not None and not self.spotlight.isVisible():
             self.spotlight.result_list.set_entries([])
+        if self.volume_mixer is not None:
+            self.volume_mixer.trim_caches()
         self.icon_loader.trim_mem_cache()
         gc.collect()
         return trim_process_working_set(run_gc=False)
@@ -1099,9 +1619,15 @@ class AuroraController(QObject):
             (self.settings_win is None or not self.settings_win.isVisible())
             and (self.spotlight is None or not self.spotlight.isVisible())
             and (self.file_search is None or not self.file_search.isVisible())
+            and (self.mouse_flyout is None or not self.mouse_flyout.isVisible())
+            and (self.headset_flyout is None or not self.headset_flyout.isVisible())
+            and (self.tx_flyout is None or not self.tx_flyout.isVisible())
+            and (self.volume_mixer is None or not self.volume_mixer.flyout_hwnd())
         ):
             if self.file_search is not None:
                 self.file_search.release_if_idle()
+            if self.volume_mixer is not None:
+                self.volume_mixer.trim_caches()
             trim_process_working_set(run_gc=True)
 
     def _on_settings_closed(self):
@@ -1113,6 +1639,14 @@ class AuroraController(QObject):
             self.spotlight.dismiss()
         if self.file_search is not None and self.file_search.isVisible():
             self.file_search.dismiss()
+        if self.volume_mixer is not None and self.volume_mixer.flyout is not None and self.volume_mixer.flyout.isVisible():
+            self.volume_mixer.flyout.dismiss()
+        if self.mouse_flyout is not None and self.mouse_flyout.isVisible():
+            self.mouse_flyout.dismiss()
+        if self.headset_flyout is not None and self.headset_flyout.isVisible():
+            self.headset_flyout.dismiss()
+        if self.tx_flyout is not None and self.tx_flyout.isVisible():
+            self.tx_flyout.dismiss()
         user32.AllowSetForegroundWindow(ASFW_ANY)
         if self.settings_win is None:
             self.settings_win = AuroraSettingsWindow(self)
@@ -1480,6 +2014,8 @@ class AuroraController(QObject):
         toggle_cards: str | None = None,
         toggle_desktop_icons: str | None = None,
         toggle_memo: str | None = None,
+        volume_mixer: str | None = None,
+        tx_control: str | None = None,
         settings: str | None = None,
     ) -> dict[str, bool]:
         if double_ctrl_spotlight is not None:
@@ -1498,6 +2034,10 @@ class AuroraController(QObject):
             self.hotkeys_cfg["toggle_desktop_icons"] = toggle_desktop_icons.strip()
         if toggle_memo is not None:
             self.hotkeys_cfg["toggle_memo"] = toggle_memo.strip()
+        if volume_mixer is not None:
+            self.hotkeys_cfg["volume_mixer"] = volume_mixer.strip()
+        if tx_control is not None:
+            self.hotkeys_cfg["tx_control"] = tx_control.strip()
         if settings is not None:
             self.hotkeys_cfg["settings"] = settings.strip()
 
@@ -1508,6 +2048,8 @@ class AuroraController(QObject):
             self.hotkeys_cfg.get("toggle_desktop_icons", ""),
             self.hotkeys_cfg.get("toggle_memo", ""),
             self.hotkeys_cfg.get("file_search", ""),
+            self.hotkeys_cfg.get("volume_mixer", ""),
+            self.hotkeys_cfg.get("tx_control", ""),
         )
         self._refresh_tray_labels()
         self._save_config()
@@ -1521,6 +2063,8 @@ class AuroraController(QObject):
             toggle_cards=DEFAULT_HOTKEYS["toggle_cards"],
             toggle_desktop_icons=DEFAULT_HOTKEYS["toggle_desktop_icons"],
             toggle_memo=DEFAULT_HOTKEYS["toggle_memo"],
+            volume_mixer=DEFAULT_HOTKEYS["volume_mixer"],
+            tx_control=DEFAULT_HOTKEYS["tx_control"],
             settings=DEFAULT_HOTKEYS["settings"],
         )
 
@@ -1593,13 +2137,44 @@ class AuroraController(QObject):
         hwnds = {int(w.winId()) for w in self._all_stackable_windows()}
         if hasattr(self, "clock_widget") and self.clock_widget.isVisible():
             hwnds.add(int(self.clock_widget.winId()))
+        if hasattr(self, "ambient_overlay") and self.ambient_overlay.isVisible():
+            hwnds.add(int(self.ambient_overlay.winId()))
         if self.spotlight is not None and self.spotlight.isVisible():
             hwnds.add(int(self.spotlight.winId()))
         if self.file_search is not None and self.file_search.isVisible():
             hwnds.add(int(self.file_search.winId()))
         if self.settings_win is not None and self.settings_win.isVisible():
             hwnds.add(int(self.settings_win.winId()))
+        if self.mouse_battery_tray is not None and self.mouse_battery_tray.isVisible():
+            hwnds.add(int(self.mouse_battery_tray.winId()))
+        if self.mouse_flyout is not None and self.mouse_flyout.isVisible():
+            hwnds.add(int(self.mouse_flyout.winId()))
+        if self.headset_battery_tray is not None and self.headset_battery_tray.isVisible():
+            hwnds.add(int(self.headset_battery_tray.winId()))
+        if self.headset_flyout is not None and self.headset_flyout.isVisible():
+            hwnds.add(int(self.headset_flyout.winId()))
+        if self.tx_taskbar_tray is not None and self.tx_taskbar_tray.isVisible():
+            hwnds.add(int(self.tx_taskbar_tray.winId()))
+        if self.tx_flyout is not None and self.tx_flyout.isVisible():
+            hwnds.add(int(self.tx_flyout.winId()))
+        if self.volume_mixer is not None:
+            vm_hwnd = self.volume_mixer.flyout_hwnd()
+            if vm_hwnd:
+                hwnds.add(vm_hwnd)
         return hwnds
+
+    def _watch_screen_signals(self, screen):
+        if screen is None:
+            return
+        try:
+            screen.availableGeometryChanged.connect(lambda _r: self._on_display_topology_changed())
+            screen.logicalDotsPerInchChanged.connect(lambda _dpi: self._on_display_topology_changed())
+        except Exception:
+            pass
+
+    def _on_screen_added(self, screen):
+        self._watch_screen_signals(screen)
+        self._on_display_topology_changed()
 
     def _on_display_topology_changed(self):
         """Immediately pause DWM/taskbar mutations when a monitor connects/disconnects to prevent gray-screen hangs."""
@@ -1608,8 +2183,18 @@ class AuroraController(QObject):
             self.spotlight.dismiss()
         if self.file_search is not None and self.file_search.isVisible():
             self.file_search.dismiss()
+        if self.mouse_flyout is not None and self.mouse_flyout.isVisible():
+            self.mouse_flyout.dismiss()
+        if self.headset_flyout is not None and self.headset_flyout.isVisible():
+            self.headset_flyout.dismiss()
+        if self.tx_flyout is not None and self.tx_flyout.isVisible():
+            self.tx_flyout.dismiss()
+        if self.volume_mixer is not None:
+            self.volume_mixer.on_display_topology_changed()
         # Pause Win32 taskbar DWM calls while Windows/Explorer rebuilds display topology
         self.taskbar_engine.pause_for_display_change(2.2)
+        if hasattr(self, "wallpaper_engine") and self.wallpaper_engine is not None:
+            self.wallpaper_engine.pause_for_display_change(2.2)
         self._display_recovery_timer.start()
 
     def _rescue_widget_onto_visible_screen(self, w: QWidget, prefer_top_right: bool = False):
@@ -1644,29 +2229,58 @@ class AuroraController(QObject):
 
         if self.clock_widget.isVisible():
             self._rescue_widget_onto_visible_screen(self.clock_widget, prefer_top_right=True)
+            self.clock_cfg["x"] = self.clock_widget.x()
+            self.clock_cfg["y"] = self.clock_widget.y()
             self.clock_widget.ensure_desktop_pinned()
             self.clock_widget.refresh()
+
+        if hasattr(self, "ambient_overlay") and self.ambient_overlay is not None and self.ambient_overlay.isVisible():
+            if QGuiApplication.screenAt(self.ambient_overlay.frameGeometry().center()) is None:
+                self.ambient_overlay.reset_to_monitor_bottom_center(save=False)
+            self.ambient_overlay.ensure_desktop_pinned()
+            self.ambient_overlay.refresh()
+
+        if hasattr(self, "wallpaper_engine") and self.wallpaper_engine is not None:
+            self.wallpaper_engine.on_display_topology_settled()
 
         if self.spotlight is not None:
             self.spotlight._acrylic_ready = False
         if self.file_search is not None:
             self.file_search._acrylic_ready = False
+        if self.mouse_flyout is not None:
+            self.mouse_flyout._acrylic_applied = False
+        if self.headset_flyout is not None:
+            self.headset_flyout._acrylic_applied = False
+        if self.tx_flyout is not None:
+            self.tx_flyout._acrylic_applied = False
 
         # 2. Re-apply taskbar transparency safely after the pause window expires
         QTimer.singleShot(800, lambda: self.taskbar_engine.apply_all(force_reset_blur=True))
 
     def _on_explorer_restarted(self):
-        """Re-pin all desktop widgets, re-show tray, and re-apply taskbar transparency after cold boot or Explorer restart."""
+        """Re-pin all desktop widgets, re-show tray, re-reflow layout, and re-apply taskbar transparency after cold boot or Explorer restart."""
+        self.reflow_vertical_stack()
         for w in self._all_stackable_windows():
+            if w.group_key in self.dragged_keys:
+                self._rescue_widget_onto_visible_screen(w, prefer_top_right=False)
             if w.isVisible():
                 w.ensure_native_desktop_style(reset_surface=True)
         if self.clock_widget.isVisible():
+            self._rescue_widget_onto_visible_screen(self.clock_widget, prefer_top_right=True)
+            self.clock_cfg["x"] = self.clock_widget.x()
+            self.clock_cfg["y"] = self.clock_widget.y()
             self.clock_widget.ensure_desktop_pinned()
+        if hasattr(self, "ambient_overlay") and self.ambient_overlay is not None and self.ambient_overlay.isVisible():
+            self.ambient_overlay.ensure_desktop_pinned()
+        if hasattr(self, "wallpaper_engine") and self.wallpaper_engine is not None:
+            self.wallpaper_engine.on_explorer_restarted()
         if self.hide_desktop_icons is True:
             set_system_desktop_icons_visible(False)
         self.taskbar_engine.apply_all()
         if hasattr(self, "tray") and not self.tray.isVisible():
             self.tray.show()
+        if self.volume_mixer is not None:
+            self.volume_mixer.on_explorer_restarted()
 
     def _enforce_desktop_z_order(self):
         if self._display_recovery_timer.isActive():
@@ -1690,6 +2304,8 @@ class AuroraController(QObject):
 
         if self.clock_widget.isVisible():
             send_to_bottom(int(self.clock_widget.winId()))
+        if hasattr(self, "ambient_overlay") and self.ambient_overlay is not None and self.ambient_overlay.isVisible():
+            send_to_bottom(int(self.ambient_overlay.winId()))
 
     def _enforce_all_bottom(self):
         if self._display_recovery_timer.isActive():
@@ -1847,6 +2463,50 @@ class AuroraController(QObject):
         self.act_file_search = menu.addAction("📂 全盘文件秒搜")
         self.act_file_search.triggered.connect(self.toggle_file_search)
 
+        self.act_mouse_ctrl = menu.addAction("🖱️ 罗技鼠标控制 (DPI / 回报率)")
+        self.act_mouse_ctrl.triggered.connect(lambda: self.open_settings("mouse"))
+
+        self.act_headset_ctrl = menu.addAction("🎧 索尼耳机控制 (EQ / 降噪)")
+        self.act_headset_ctrl.triggered.connect(lambda: self.open_settings("headset"))
+
+        self.act_tx_ctrl = menu.addAction("💻 天选硬件控制 (性能 / 风扇 / 睿频)")
+        self.act_tx_ctrl.triggered.connect(lambda: self.open_settings("tx_control"))
+
+        tx_menu = menu.addMenu("🔥 性能模式与睿频")
+        tx_menu.setStyleSheet(MENU_QSS)
+        tx_mode_grp = QActionGroup(menu)
+        tx_mode_grp.setExclusive(True)
+        self._tray_tx_mode_actions: dict = {}
+        for mkey, mlabel in TX_MODE_NAMES.items():
+            a = tx_menu.addAction(f"{mlabel} 模式")
+            a.setCheckable(True)
+            a.setChecked(mkey == self.tx_cfg.get("current_mode", "performance"))
+            tx_mode_grp.addAction(a)
+            a.triggered.connect(lambda _c=False, k=mkey: self._on_tray_tx_mode(k))
+            self._tray_tx_mode_actions[mkey] = a
+        tx_menu.addSeparator()
+        tx_boost_grp = QActionGroup(menu)
+        tx_boost_grp.setExclusive(True)
+        self._tray_tx_boost_actions: dict = {}
+        for bval, blabel in CPU_BOOST_QUICK_OPTIONS:
+            a = tx_menu.addAction(f"睿频：{blabel}")
+            a.setCheckable(True)
+            a.setChecked(bval == self.tx_cfg.get("cpu_boost_mode", 0))
+            tx_boost_grp.addAction(a)
+            a.triggered.connect(lambda _c=False, v=bval: self._on_tray_tx_boost(v))
+            self._tray_tx_boost_actions[bval] = a
+        tx_menu.addSeparator()
+        tx_bat_grp = QActionGroup(menu)
+        tx_bat_grp.setExclusive(True)
+        self._tray_tx_bat_actions: dict = {}
+        for lval in (60, 80, 100):
+            a = tx_menu.addAction(f"电池上限：{lval}%")
+            a.setCheckable(True)
+            a.setChecked(lval == self.tx_cfg.get("battery_limit", 100))
+            tx_bat_grp.addAction(a)
+            a.triggered.connect(lambda _c=False, v=lval: self._on_tray_tx_battery_limit(v))
+            self._tray_tx_bat_actions[lval] = a
+
         menu.addSeparator()
 
         self.act_desk_icons = menu.addAction("✨ 接管纯净桌面 (隐藏系统图标)")
@@ -1885,8 +2545,52 @@ class AuroraController(QObject):
         self.act_mouse_bat_tray.setChecked(self.show_mouse_battery_tray)
         self.act_mouse_bat_tray.triggered.connect(self.set_show_mouse_battery_tray)
 
+        self.act_headset_bat_tray = widgets_menu.addAction("🎧 任务栏耳机电量 (INZONE)")
+        self.act_headset_bat_tray.setCheckable(True)
+        self.act_headset_bat_tray.setChecked(self.show_headset_battery_tray)
+        self.act_headset_bat_tray.triggered.connect(self.set_show_headset_battery_tray)
+
+        self.act_tx_taskbar_tray = widgets_menu.addAction("💻 任务栏硬件温控角标 (天选)")
+        self.act_tx_taskbar_tray.setCheckable(True)
+        self.act_tx_taskbar_tray.setChecked(self.show_tx_taskbar_tray)
+        self.act_tx_taskbar_tray.triggered.connect(self.set_show_tx_taskbar_tray)
+
+        self.act_volume_mixer_tray = widgets_menu.addAction("🔊 任务栏独立音量合成器 (EarTrumpet)")
+        self.act_volume_mixer_tray.setCheckable(True)
+        self.act_volume_mixer_tray.setChecked(self.show_volume_mixer_tray)
+        self.act_volume_mixer_tray.triggered.connect(self.set_show_volume_mixer_tray)
+
         look_menu = menu.addMenu("🎨 外观与任务栏")
         look_menu.setStyleSheet(MENU_QSS)
+
+        wp_menu = menu.addMenu("🖼️ 壁纸与频谱")
+        wp_menu.setStyleSheet(MENU_QSS)
+
+        act_wp_open = wp_menu.addAction("⚙️ 管理本地壁纸与频谱...")
+        act_wp_open.triggered.connect(lambda: self.open_settings("wallpaper"))
+
+        self.act_wp_pause = wp_menu.addAction("⏸️ 暂停动态壁纸")
+        self.act_wp_pause.triggered.connect(lambda: self.wallpaper_engine.toggle_manual_pause())
+
+        act_wp_next = wp_menu.addAction("⏭️ 切换下一张壁纸")
+        act_wp_next.triggered.connect(lambda: self.wallpaper_engine.advance_slideshow())
+
+        self.act_wp_mute = wp_menu.addAction("🔇 静音动态壁纸声音")
+        self.act_wp_mute.setCheckable(True)
+        self.act_wp_mute.setChecked(bool(self.wallpaper_engine.cfg.get("muted", True)))
+        self.act_wp_mute.triggered.connect(lambda checked: self.wallpaper_engine.set_muted(bool(checked)))
+
+        wp_menu.addSeparator()
+
+        self.act_amb_tray = wp_menu.addAction("🎵 副屏实时频谱与居中时钟")
+        self.act_amb_tray.setCheckable(True)
+        self.act_amb_tray.setChecked(bool(self.ambient_overlay.cfg.get("enabled", True)))
+        self.act_amb_tray.triggered.connect(
+            lambda checked: self.ambient_overlay.apply_config_changes(enabled=bool(checked))
+        )
+
+        act_wp_folder = wp_menu.addAction("📂 打开 Wallpapers 文件夹")
+        act_wp_folder.triggered.connect(self._open_wallpapers_folder)
 
         theme_grp = QActionGroup(menu)
         theme_grp.setExclusive(True)
@@ -1979,6 +2683,17 @@ class AuroraController(QObject):
             self.act_clock_tray.blockSignals(True)
             self.act_clock_tray.setChecked(bool(self.clock_cfg.get("enabled", True)))
             self.act_clock_tray.blockSignals(False)
+        if hasattr(self, "act_wp_pause") and hasattr(self, "wallpaper_engine"):
+            paused = self.wallpaper_engine.is_manually_paused()
+            self.act_wp_pause.setText("▶️ 恢复动态壁纸" if paused else "⏸️ 暂停动态壁纸")
+        if hasattr(self, "act_wp_mute") and hasattr(self, "wallpaper_engine"):
+            self.act_wp_mute.blockSignals(True)
+            self.act_wp_mute.setChecked(bool(self.wallpaper_engine.cfg.get("muted", True)))
+            self.act_wp_mute.blockSignals(False)
+        if hasattr(self, "act_amb_tray") and hasattr(self, "ambient_overlay"):
+            self.act_amb_tray.blockSignals(True)
+            self.act_amb_tray.setChecked(bool(self.ambient_overlay.cfg.get("enabled", True)))
+            self.act_amb_tray.blockSignals(False)
         if hasattr(self, "act_media_tray"):
             self.act_media_tray.blockSignals(True)
             self.act_media_tray.setChecked(self.show_media_capsule)
@@ -1991,6 +2706,39 @@ class AuroraController(QObject):
             self.act_mouse_bat_tray.blockSignals(True)
             self.act_mouse_bat_tray.setChecked(self.show_mouse_battery_tray)
             self.act_mouse_bat_tray.blockSignals(False)
+        if hasattr(self, "act_headset_bat_tray"):
+            self.act_headset_bat_tray.blockSignals(True)
+            self.act_headset_bat_tray.setChecked(self.show_headset_battery_tray)
+            self.act_headset_bat_tray.blockSignals(False)
+        if hasattr(self, "act_tx_taskbar_tray"):
+            self.act_tx_taskbar_tray.blockSignals(True)
+            self.act_tx_taskbar_tray.setChecked(self.show_tx_taskbar_tray)
+            self.act_tx_taskbar_tray.blockSignals(False)
+        if hasattr(self, "_tray_tx_mode_actions"):
+            cur_m = self.tx_cfg.get("current_mode", "performance")
+            for k, act in self._tray_tx_mode_actions.items():
+                act.blockSignals(True)
+                act.setChecked(k == cur_m)
+                act.blockSignals(False)
+        if hasattr(self, "_tray_tx_boost_actions"):
+            cur_b = self.tx_cfg.get("cpu_boost_mode", 0)
+            for v, act in self._tray_tx_boost_actions.items():
+                act.blockSignals(True)
+                act.setChecked(v == cur_b)
+                act.blockSignals(False)
+        if hasattr(self, "_tray_tx_bat_actions"):
+            cur_l = self.tx_cfg.get("battery_limit", 100)
+            for v, act in self._tray_tx_bat_actions.items():
+                act.blockSignals(True)
+                act.setChecked(v == cur_l)
+                act.blockSignals(False)
+        if hasattr(self, "act_volume_mixer_tray"):
+            vm_hk = self.hotkeys_cfg.get("volume_mixer", "")
+            vm_suffix = f" ({format_hotkey_label(vm_hk)})" if vm_hk else ""
+            self.act_volume_mixer_tray.blockSignals(True)
+            self.act_volume_mixer_tray.setChecked(self.show_volume_mixer_tray)
+            self.act_volume_mixer_tray.setText(f"🔊 任务栏独立音量合成器 (EarTrumpet){vm_suffix}")
+            self.act_volume_mixer_tray.blockSignals(False)
         if hasattr(self, "_tray_theme_actions"):
             for k, act in self._tray_theme_actions.items():
                 act.blockSignals(True)
@@ -2052,6 +2800,13 @@ class AuroraController(QObject):
     def _on_update_check_failed(self, err: str):
         self._show_update_box("Aurora Desktop", f"检查更新失败：{err}", icon=QMessageBox.Warning)
 
+    def _open_wallpapers_folder(self):
+        WALLPAPERS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(WALLPAPERS_DIR))
+        except OSError:
+            pass
+
     def rescan_desktop_shortcuts(self) -> int:
         summary = scan_and_organize()
         self.reload_all_groups()
@@ -2075,20 +2830,47 @@ class AuroraController(QObject):
         self.hotkey_receiver.cleanup()
         if self.settings_win is not None:
             self.settings_win.close()
+        if self.memo_card is not None:
+            self.memo_card.flush_save()
+            self.memo_card.close()
         if self.media_capsule is not None:
             self.media_capsule.shutdown()
             self.media_capsule.close()
         if self.weather_widget is not None:
             self.weather_widget.shutdown()
             self.weather_widget.close()
+        if hasattr(self, "logitech_wake_guard") and self.logitech_wake_guard is not None:
+            self.logitech_wake_guard.stop()
+        if self.mouse_flyout is not None:
+            self.mouse_flyout.shutdown()
         if self.mouse_battery_tray is not None:
             self.mouse_battery_tray.shutdown()
+        shutdown_shared_hidpp_manager()
+        if self.headset_flyout is not None:
+            self.headset_flyout.shutdown()
+        if self.headset_battery_tray is not None:
+            self.headset_battery_tray.shutdown()
+        shutdown_shared_inzone_manager()
+        if self.tx_flyout is not None:
+            self.tx_flyout.shutdown()
+        if self.tx_taskbar_tray is not None:
+            self.tx_taskbar_tray.shutdown()
+        shutdown_shared_tx_manager()
+        if self.volume_mixer is not None:
+            self.volume_mixer.shutdown()
+        self.taskbar_engine.shutdown_restore()
+        if hasattr(self, "ambient_overlay") and self.ambient_overlay is not None:
+            self.ambient_overlay.shutdown()
+            self.ambient_overlay.close()
+        if hasattr(self, "wallpaper_engine") and self.wallpaper_engine is not None:
+            self.wallpaper_engine.shutdown()
         self.smart_guides.close()
         self.spotlight.close()
         if self.file_search is not None:
             self.file_search.shutdown()
             self.file_search.close()
         self.clock_widget.close()
+        shutdown_global_ticker()
         self.tray.hide()
         self.app.quit()
 

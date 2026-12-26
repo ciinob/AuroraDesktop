@@ -50,9 +50,14 @@ from PySide6.QtWidgets import (
 )
 
 from clock_widget import CLOCK_STYLES
+from headset_control_widget import SonyInzoneControlPanel
 from icon_extractor import format_display_name
+from mouse_control_widget import LogitechMouseControlPanel
 from paths import APP_VERSION, DATA_ROOT, GROUPS_DIR, ICON_ICO_PATH, ICON_PNG_PATH
 from taskbar_engine import TASKBAR_MODES
+from tx_control_widget import TxControlPanel
+from volume_mixer import VOLUME_MIXER_ICON_STYLES
+from wallpaper_panel import AuroraWallpaperControlPanel
 from widgets import (
     AURORA_THEMES,
     DIALOG_QSS,
@@ -694,10 +699,14 @@ class AuroraSettingsWindow(QWidget):
     PAGE_INDEX = {
         "general": 0,
         "widgets": 1,
-        "groups": 2,
-        "icons": 3,
-        "hotkeys": 4,
-        "appearance": 5,
+        "wallpaper": 2,
+        "mouse": 3,
+        "headset": 4,
+        "tx_control": 5,
+        "groups": 6,
+        "icons": 7,
+        "hotkeys": 8,
+        "appearance": 9,
     }
 
     def __init__(self, controller: AuroraController, parent=None):
@@ -706,6 +715,10 @@ class AuroraSettingsWindow(QWidget):
         self._syncing = False
         self._closed = False
         self._icons_dirty = True
+        self._wallpaper_loaded = False
+        self._mouse_loaded = False
+        self._headset_loaded = False
+        self._tx_loaded = False
         self._selected_group_key: str = ""
         self._selected_item_path: Path | None = None
 
@@ -793,10 +806,14 @@ class AuroraSettingsWindow(QWidget):
         nav_specs = [
             ("⚡  常规与性能", 0),
             ("🧩  桌面组件", 1),
-            ("🧊  胶囊分组", 2),
-            ("🎨  图标自定义", 3),
-            ("⌨️  全局热键", 4),
-            ("✨  外观与任务栏", 5),
+            ("🖼️  壁纸与频谱", 2),
+            ("🖱️  罗技鼠标控制", 3),
+            ("🎧  索尼耳机控制", 4),
+            ("💻  天选硬件控制", 5),
+            ("🧊  胶囊分组", 6),
+            ("🎨  图标自定义", 7),
+            ("⌨️  全局热键", 8),
+            ("✨  外观与任务栏", 9),
         ]
         for label, idx in nav_specs:
             btn = QPushButton(label)
@@ -828,6 +845,10 @@ class AuroraSettingsWindow(QWidget):
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_general_page())
         self.stack.addWidget(self._build_widgets_page())
+        self.stack.addWidget(self._build_wallpaper_page())
+        self.stack.addWidget(self._build_mouse_page())
+        self.stack.addWidget(self._build_headset_page())
+        self.stack.addWidget(self._build_tx_page())
         self.stack.addWidget(self._build_groups_page())
         self.stack.addWidget(self._build_icons_page())
         self.stack.addWidget(self._build_hotkeys_page())
@@ -874,6 +895,14 @@ class AuroraSettingsWindow(QWidget):
                     sig.disconnect(slot)
                 except (RuntimeError, TypeError):
                     pass
+            if hasattr(self, "wallpaper_panel") and self.wallpaper_panel is not None:
+                self.wallpaper_panel.shutdown()
+            if hasattr(self, "mouse_panel") and self.mouse_panel is not None:
+                self.mouse_panel.shutdown()
+            if hasattr(self, "headset_panel") and self.headset_panel is not None:
+                self.headset_panel.shutdown()
+            if hasattr(self, "tx_panel") and self.tx_panel is not None:
+                self.tx_panel.shutdown()
             if hasattr(self, "item_list"):
                 self.item_list.clear()
             self.ctrl._on_settings_closed()
@@ -882,8 +911,23 @@ class AuroraSettingsWindow(QWidget):
 
     def _on_nav_clicked(self, idx: int):
         self.stack.setCurrentIndex(idx)
+        if hasattr(self, "tx_panel") and self.tx_panel is not None:
+            if idx == self.PAGE_INDEX["tx_control"]:
+                self._tx_loaded = True
+                self.tx_panel.start_polling()
+            else:
+                self.tx_panel.pause_polling()
         if idx == self.PAGE_INDEX["icons"] and self._icons_dirty:
             self._refresh_icons_page()
+        elif idx == self.PAGE_INDEX["wallpaper"]:
+            self._wallpaper_loaded = True
+            self.wallpaper_panel.refresh()
+        elif idx == self.PAGE_INDEX["mouse"] and not self._mouse_loaded:
+            self._mouse_loaded = True
+            self.mouse_panel.refresh_hardware(force_rescan=False)
+        elif idx == self.PAGE_INDEX["headset"] and not self._headset_loaded:
+            self._headset_loaded = True
+            self.headset_panel.refresh_hardware(force_rescan=False)
 
     def _center_on_screen(self):
         scr = QGuiApplication.primaryScreen()
@@ -903,6 +947,20 @@ class AuroraSettingsWindow(QWidget):
             self._select_group_in_list(target)
         elif page_key == "icons" and isinstance(target, Path):
             self._focus_specific_item(target)
+        elif page_key == "wallpaper":
+            self._wallpaper_loaded = True
+            self.wallpaper_panel.refresh()
+        elif page_key == "mouse":
+            self._mouse_loaded = True
+            self.mouse_panel.refresh_hardware(force_rescan=False)
+        elif page_key == "headset":
+            self._headset_loaded = True
+            self.headset_panel.refresh_hardware(force_rescan=False)
+        elif page_key == "tx_control":
+            self._tx_loaded = True
+            self.tx_panel.start_polling()
+        if page_key != "tx_control" and hasattr(self, "tx_panel") and self.tx_panel is not None:
+            self.tx_panel.pause_polling()
 
     # =========================================================================
     # Page 0: General & Performance
@@ -1152,12 +1210,94 @@ class AuroraSettingsWindow(QWidget):
         ))
         _add_divider(l_wid)
 
+        mouse_bat_wrap = QWidget()
+        mb_lay = QHBoxLayout(mouse_bat_wrap)
+        mb_lay.setContentsMargins(0, 0, 0, 0)
+        mb_lay.setSpacing(10)
+        btn_open_mouse = QPushButton("🎯 DPI / 回报率调参")
+        btn_open_mouse.setCursor(Qt.PointingHandCursor)
+        btn_open_mouse.clicked.connect(lambda: self.navigate_to("mouse"))
         self.sw_mouse_battery_tray = AuroraToggleSwitch()
         self.sw_mouse_battery_tray.toggled.connect(lambda v: not self._syncing and self.ctrl.set_show_mouse_battery_tray(v))
+        mb_lay.addWidget(btn_open_mouse)
+        mb_lay.addWidget(self.sw_mouse_battery_tray)
         l_wid.addLayout(_make_setting_row(
-            "🖱️ 任务栏右侧显示鼠标电量",
-            "在 Windows 任务栏右下角托盘实时显示罗技 G HUB / 蓝牙鼠标剩余电量",
-            self.sw_mouse_battery_tray,
+            "🖱️ 任务栏右侧显示鼠标电量 (原生 HID++ 2.0)",
+            "原生直连罗技 HID++ 2.0 / 蓝牙 / G HUB 实时读取电量；左键点击任务栏电量可快捷切换 DPI 与回报率",
+            mouse_bat_wrap,
+        ))
+        _add_divider(l_wid)
+
+        headset_bat_wrap = QWidget()
+        hb_lay = QHBoxLayout(headset_bat_wrap)
+        hb_lay.setContentsMargins(0, 0, 0, 0)
+        hb_lay.setSpacing(10)
+        btn_open_headset = QPushButton("🎚️ EQ / 降噪调参")
+        btn_open_headset.setCursor(Qt.PointingHandCursor)
+        btn_open_headset.clicked.connect(lambda: self.navigate_to("headset"))
+        self.sw_headset_battery_tray = AuroraToggleSwitch()
+        self.sw_headset_battery_tray.toggled.connect(
+            lambda v: not self._syncing and hasattr(self.ctrl, "set_show_headset_battery_tray") and self.ctrl.set_show_headset_battery_tray(v)
+        )
+        hb_lay.addWidget(btn_open_headset)
+        hb_lay.addWidget(self.sw_headset_battery_tray)
+        l_wid.addLayout(_make_setting_row(
+            "🎧 任务栏右侧显示耳机电量 (索尼 INZONE H9 II)",
+            "原生 USB HID 直读耳机实时电量；左键点击任务栏耳机电量可快捷切换降噪模式、声音预设与音量平衡",
+            headset_bat_wrap,
+        ))
+        _add_divider(l_wid)
+
+        tx_bat_wrap = QWidget()
+        tb_lay = QHBoxLayout(tx_bat_wrap)
+        tb_lay.setContentsMargins(0, 0, 0, 0)
+        tb_lay.setSpacing(10)
+        btn_open_tx = QPushButton("🎛️ 模式 / 风扇 / 睿频")
+        btn_open_tx.setCursor(Qt.PointingHandCursor)
+        btn_open_tx.clicked.connect(lambda: self.navigate_to("tx_control"))
+        self.sw_tx_taskbar_tray = AuroraToggleSwitch()
+        self.sw_tx_taskbar_tray.toggled.connect(
+            lambda v: not self._syncing and hasattr(self.ctrl, "set_show_tx_taskbar_tray") and self.ctrl.set_show_tx_taskbar_tray(v)
+        )
+        tb_lay.addWidget(btn_open_tx)
+        tb_lay.addWidget(self.sw_tx_taskbar_tray)
+        l_wid.addLayout(_make_setting_row(
+            "💻 任务栏右侧显示硬件温控角标 (天选)",
+            "直连华硕 ATKACPI 实时显示 CPU 温度与当前性能模式；左键弹出快捷控制，右键切换模式与睿频",
+            tx_bat_wrap,
+        ))
+        _add_divider(l_wid)
+
+        self.sw_volume_mixer_tray = AuroraToggleSwitch()
+        self.sw_volume_mixer_tray.toggled.connect(
+            lambda v: not self._syncing and hasattr(self.ctrl, "set_show_volume_mixer_tray") and self.ctrl.set_show_volume_mixer_tray(v)
+        )
+        l_wid.addLayout(_make_setting_row(
+            "🔊 任务栏独立音量合成器 (EarTrumpet 融合版)",
+            "在任务栏托盘常驻 EarTrumpet 小图标：左键独立控制每个应用音量与实时电平，中键静音，右键一键切换输出设备与移至设备",
+            self.sw_volume_mixer_tray,
+        ))
+
+        vm_wrap = QWidget()
+        vm_lay = QHBoxLayout(vm_wrap)
+        vm_lay.setContentsMargins(0, 0, 0, 0)
+        vm_lay.setSpacing(8)
+        self.seg_vm_icon_style = SegmentedPillControl([
+            (k, lbl) for k, lbl in VOLUME_MIXER_ICON_STYLES.items()
+        ])
+        self.seg_vm_icon_style.valueChanged.connect(
+            lambda v: not self._syncing and hasattr(self.ctrl, "set_volume_mixer_icon_style") and self.ctrl.set_volume_mixer_icon_style(str(v))
+        )
+        self.btn_open_vm = QPushButton("立即打开")
+        self.btn_open_vm.clicked.connect(
+            lambda: hasattr(self.ctrl, "toggle_volume_mixer") and self.ctrl.toggle_volume_mixer(False)
+        )
+        vm_lay.addWidget(self.seg_vm_icon_style)
+        vm_lay.addWidget(self.btn_open_vm)
+        l_wid.addLayout(_make_setting_row(
+            "音量合成器托盘图标样式",
+            "默认使用经典 EarTrumpet 号角图标，自动适配深色 / 浅色任务栏",
+            vm_wrap,
         ))
         lay.addWidget(c_wid)
 
@@ -1236,6 +1376,10 @@ class AuroraSettingsWindow(QWidget):
         self.sw_weather_widget.setChecked(self.ctrl.show_weather_widget)
         self.sw_memo.setChecked(self.ctrl.show_memo)
         self.sw_mouse_battery_tray.setChecked(self.ctrl.show_mouse_battery_tray)
+        self.sw_headset_battery_tray.setChecked(bool(getattr(self.ctrl, "show_headset_battery_tray", True)))
+        self.sw_tx_taskbar_tray.setChecked(bool(getattr(self.ctrl, "show_tx_taskbar_tray", True)))
+        self.sw_volume_mixer_tray.setChecked(bool(getattr(self.ctrl, "show_volume_mixer_tray", True)))
+        self.seg_vm_icon_style.set_value(str(getattr(self.ctrl, "volume_mixer_icon_style", "horn")))
         city = self.ctrl.weather_cfg.get("city", "北京")
         self.lbl_weather_city.setText(f"当前：{city}")
 
@@ -1252,7 +1396,55 @@ class AuroraSettingsWindow(QWidget):
         self.sw_clk_ct.setChecked(bool(cc.get("click_through", False)))
 
     # =========================================================================
-    # Page 2: Capsules & Groups
+    # Page 2: Logitech HID++ 2.0 Mouse Control
+    # =========================================================================
+    def _build_wallpaper_page(self) -> QWidget:
+        self.wallpaper_panel = AuroraWallpaperControlPanel(
+            controller=self.ctrl,
+            toggle_cls=AuroraToggleSwitch,
+            segmented_cls=SegmentedPillControl,
+            make_card_fn=_make_card,
+            add_divider_fn=_add_divider,
+            make_row_fn=_make_setting_row,
+            parent=self,
+        )
+        return _wrap_scroll(self.wallpaper_panel)
+
+    def _build_mouse_page(self) -> QWidget:
+        initial_cfg = self.ctrl.get_mouse_cfg() if hasattr(self.ctrl, "get_mouse_cfg") else {}
+        self.mouse_panel = LogitechMouseControlPanel(mouse_cfg=initial_cfg)
+        if hasattr(self.ctrl, "update_mouse_cfg"):
+            self.mouse_panel.configChanged.connect(self.ctrl.update_mouse_cfg)
+        if hasattr(self.ctrl, "on_mouse_live_metrics"):
+            self.mouse_panel.liveMetricsUpdated.connect(self.ctrl.on_mouse_live_metrics)
+        return _wrap_scroll(self.mouse_panel)
+
+    # =========================================================================
+    # Page 3: Sony INZONE H9 II Headset Control
+    # =========================================================================
+    def _build_headset_page(self) -> QWidget:
+        initial_cfg = self.ctrl.get_inzone_cfg() if hasattr(self.ctrl, "get_inzone_cfg") else {}
+        self.headset_panel = SonyInzoneControlPanel(inzone_cfg=initial_cfg)
+        if hasattr(self.ctrl, "update_inzone_cfg"):
+            self.headset_panel.configChanged.connect(self.ctrl.update_inzone_cfg)
+        if hasattr(self.ctrl, "on_headset_live_state"):
+            self.headset_panel.liveStateUpdated.connect(self.ctrl.on_headset_live_state)
+        return _wrap_scroll(self.headset_panel)
+
+    # =========================================================================
+    # Page 5: ASUS TX Gaming Hardware Control
+    # =========================================================================
+    def _build_tx_page(self) -> QWidget:
+        initial_cfg = self.ctrl.get_tx_cfg() if hasattr(self.ctrl, "get_tx_cfg") else {}
+        self.tx_panel = TxControlPanel(tx_cfg=initial_cfg)
+        if hasattr(self.ctrl, "update_tx_cfg"):
+            self.tx_panel.configChanged.connect(self.ctrl.update_tx_cfg)
+        if hasattr(self.ctrl, "on_tx_live_snapshot"):
+            self.tx_panel.liveSnapshotUpdated.connect(self.ctrl.on_tx_live_snapshot)
+        return _wrap_scroll(self.tx_panel)
+
+    # =========================================================================
+    # Page 3: Capsules & Groups
     # =========================================================================
     def _build_groups_page(self) -> QWidget:
         page = QWidget()
@@ -1907,6 +2099,22 @@ class AuroraSettingsWindow(QWidget):
         l_hk.addLayout(row_memo)
         _add_divider(l_hk)
 
+        self.rec_volume_mixer, self.lbl_st_volume_mixer, row_vm = self._build_hotkey_row(
+            "🔊 呼出任务栏音量合成器 (EarTrumpet)",
+            "全局快捷键一键弹出或收起独立应用音量合成器浮层",
+            on_change=lambda spec: self._apply_hotkey_change(volume_mixer=spec),
+        )
+        l_hk.addLayout(row_vm)
+        _add_divider(l_hk)
+
+        self.rec_tx_control, self.lbl_st_tx_control, row_tx = self._build_hotkey_row(
+            "💻 呼出天选硬件快捷控制浮层",
+            "一键切换性能模式、CPU 睿频与电池充电上限",
+            on_change=lambda spec: self._apply_hotkey_change(tx_control=spec),
+        )
+        l_hk.addLayout(row_tx)
+        _add_divider(l_hk)
+
         self.rec_settings, self.lbl_st_settings, row_settings = self._build_hotkey_row(
             "⚙️ 打开极光桌面主控台",
             "随时呼出本设置主窗口",
@@ -1959,6 +2167,8 @@ class AuroraSettingsWindow(QWidget):
         self.rec_toggle.set_spec(hk.get("toggle_cards", ""))
         self.rec_desk_icons.set_spec(hk.get("toggle_desktop_icons", ""))
         self.rec_memo.set_spec(hk.get("toggle_memo", ""))
+        self.rec_volume_mixer.set_spec(hk.get("volume_mixer", ""))
+        self.rec_tx_control.set_spec(hk.get("tx_control", ""))
         self.rec_settings.set_spec(hk.get("settings", ""))
 
         for key, spec_val, lbl in [
@@ -1967,6 +2177,8 @@ class AuroraSettingsWindow(QWidget):
             ("toggle_cards", hk.get("toggle_cards", ""), self.lbl_st_toggle),
             ("toggle_desktop_icons", hk.get("toggle_desktop_icons", ""), self.lbl_st_desk_icons),
             ("toggle_memo", hk.get("toggle_memo", ""), self.lbl_st_memo),
+            ("volume_mixer", hk.get("volume_mixer", ""), self.lbl_st_volume_mixer),
+            ("tx_control", hk.get("tx_control", ""), self.lbl_st_tx_control),
             ("settings", hk.get("settings", ""), self.lbl_st_settings),
         ]:
             if not spec_val:
@@ -2068,6 +2280,17 @@ class AuroraSettingsWindow(QWidget):
         ))
         _add_divider(l_tb)
 
+        self.sw_tb_per_monitor = AuroraToggleSwitch()
+        self.sw_tb_per_monitor.toggled.connect(
+            lambda v: not self._syncing and self.ctrl.taskbar_engine._set_per_monitor_max(v)
+        )
+        l_tb.addLayout(_make_setting_row(
+            "多屏独立判定任务栏透明",
+            "主屏与副屏独立检测最大化窗口：主屏全屏化时仅主屏任务栏变不透明，空闲副屏任务栏保持透明",
+            self.sw_tb_per_monitor,
+        ))
+        _add_divider(l_tb)
+
         self.sw_tb_line = AuroraToggleSwitch()
         self.sw_tb_line.toggled.connect(lambda v: not self._syncing and self.ctrl.taskbar_engine._set_show_line(v))
         l_tb.addLayout(_make_setting_row(
@@ -2091,6 +2314,7 @@ class AuroraSettingsWindow(QWidget):
         tc = self.ctrl.taskbar_cfg
         self.seg_tb_mode.set_value(tc.get("mode", "clear"))
         self.sw_tb_max_acrylic.setChecked(bool(tc.get("max_win_acrylic", False)))
+        self.sw_tb_per_monitor.setChecked(bool(tc.get("per_monitor_max", True)))
         self.sw_tb_line.setChecked(bool(tc.get("show_line", False)))
 
     # =========================================================================
@@ -2174,6 +2398,8 @@ class AuroraSettingsWindow(QWidget):
             self._refresh_layout_presets()
             self._refresh_memory_labels()
             self._refresh_widgets_page()
+            if self.stack.currentIndex() == self.PAGE_INDEX["wallpaper"] and hasattr(self, "wallpaper_panel"):
+                self.wallpaper_panel.refresh()
             self._refresh_groups_page()
             if self.stack.currentIndex() == self.PAGE_INDEX["icons"]:
                 self._refresh_icons_page()
